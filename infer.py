@@ -10,15 +10,27 @@ Reads `id, audio_path`, writes `id, transcription` (plain tone-marked Fongbe; pa
 * ONNX Runtime int8 model, or a torch int8 fallback; greedy or KenLM beam decoding as set in system/decode.json.
 """
 import os
+import sys
 
+
+def _early_threads() -> str:
+    # --threads must act before numpy/onnxruntime are imported. Default 1 = the competition setting.
+    for i, a in enumerate(sys.argv):
+        if a == "--threads" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if a.startswith("--threads="):
+            return a.split("=", 1)[1]
+    return "1"
+
+
+THREADS = int(_early_threads())
 for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "ONNXRUNTIME_NUM_THREADS"):
-    os.environ.setdefault(_v, "1")
+    os.environ[_v] = str(THREADS)
 os.environ.setdefault("HF_HUB_OFFLINE", "1"); os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import argparse  # noqa: E402
 import csv  # noqa: E402
 import json  # noqa: E402
-import sys  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -35,13 +47,13 @@ def load_backend(system: Path):
     if onnx_path.exists():
         import onnxruntime as ort
         so = ort.SessionOptions()
-        so.intra_op_num_threads = 1; so.inter_op_num_threads = 1
+        so.intra_op_num_threads = THREADS; so.inter_op_num_threads = 1
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
         return lambda x: sess.run(None, {"x": x})[0][0]
     import torch
-    torch.set_num_threads(1)
+    torch.set_num_threads(THREADS)
     model = torch.load(system / "model.int8.pt", weights_only=False).eval()
     name = json.loads((system / "preprocessor_config.json").read_text()).get("model_input_names", ["input_features"])[0]
 
@@ -57,6 +69,9 @@ def main():
     ap.add_argument("--system", default=str(Path(__file__).resolve().parent / "system"))
     ap.add_argument("--syllabify", action="store_true", help="write ID,Target with syllabify() applied")
     ap.add_argument("--max-chunk-s", type=float, default=20.0)
+    ap.add_argument("--threads", type=int, default=1, help="CPU threads (1 = competition setting)")
+    ap.add_argument("--shard", default=None, help="K/N: only process rows K, K+N, K+2N... (parallel runs)")
+    ap.add_argument("--log-every", type=int, default=500, help="progress line every N utterances (0 = off)")
     a = ap.parse_args()
     system = Path(a.system)
     t0 = time.perf_counter()
@@ -77,9 +92,18 @@ def main():
     print(f"loaded in {time.perf_counter() - t0:.1f} s", file=sys.stderr)
 
     rows = list(csv.DictReader(open(a.csv, encoding="utf-8-sig")))
+    if a.shard:
+        k, n = (int(v) for v in a.shard.split("/"))
+        rows = rows[k::n]
     results = {}
-    for r in rows:
+    t_start, audio_s = time.perf_counter(), 0.0
+    for i, r in enumerate(rows):
+        if a.log_every and i and i % a.log_every == 0:
+            el = time.perf_counter() - t_start
+            print(f"{i:,}/{len(rows):,} utts  {audio_s / 3600:.2f} h audio  RTF {el / max(audio_s, 1e-9):.3f}  "
+                  f"ETA {el / i * (len(rows) - i) / 60:.0f} min", file=sys.stderr, flush=True)
         audio = load_audio(_resolve(Path(a.root) / r["audio_path"]))
+        audio_s += len(audio) / 16000
         parts = []
         for piece in split_long(audio, a.max_chunk_s):
             if len(piece) < 1600:
