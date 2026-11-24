@@ -18,7 +18,7 @@ data/, official/   competition files — CONFIDENTIAL, git-ignored (see "Data" b
 ## Quick start
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt                                      # LM extras: see the comment inside
 python tests/test_core.py                                            # text/metric/data checks
 python scripts/prepare_data.py --data-dir data --sources reliable --max-archives 1 --stream
 python scripts/train_ctc.py --config configs/smoke.yaml --out outputs/smoke --set data.data_dir=data
