@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from .data import basic_filter, load_manifest, speaker_cap, split, summarise, uncertain_policy, attach_uncertain_scores
-from .models import CTCModel, load_encoder
+from .models import ENCODER_DEFAULTS, CTCModel, freeze_frontend, is_omni, load_encoder
 from .text import CharTokenizer, tone_free_tokenizer
 from .train import TrainConfig
 
@@ -78,9 +78,13 @@ def build_model(cfg: dict, tok: CharTokenizer, aux: CharTokenizer | None):
             model = model.truncated(m["keep_layers"])
         return model
     enc = load_encoder(m["encoder"], m["keep_layers"], m["overrides"])
-    if m.get("freeze_feature_encoder", True) and hasattr(enc, "freeze_feature_encoder"):
-        enc.freeze_feature_encoder()          # wav2vec2-family CNN front end (standard recipe)
+    if m.get("freeze_feature_encoder", True):
+        freeze_frontend(enc)                  # wav2vec2-family CNN front end (standard recipe)
     model = CTCModel(enc, len(tok), len(aux) if aux else 0, m["inter_layers"])
+    if is_omni(enc):                          # no SpecAugment inside OmniASR: time masking on the CNN output
+        ov = m.get("overrides") or {}
+        model.set_time_mask(ov.get("mask_time_prob", ENCODER_DEFAULTS["mask_time_prob"]),
+                            ov.get("mask_time_length", ENCODER_DEFAULTS["mask_time_length"]))
     if m.get("init_head_from"):
         init_head_from_pretrained(model, tok, m["init_head_from"])
     n = sum(p.numel() for p in model.parameters()) / 1e6
@@ -89,25 +93,41 @@ def build_model(cfg: dict, tok: CharTokenizer, aux: CharTokenizer | None):
 
 
 def init_head_from_pretrained(model: CTCModel, tok: CharTokenizer, hf_ctc_name: str):
-    """Copy output-layer rows of a pretrained CTC model (e.g. omniASR-CTC-300M, which already saw Fon) for every
-    symbol both vocabularies share; the blank row comes from its pad/blank token. Starts fine-tuning from a head that
-    already 'knows' the letters instead of a random one."""
+    """Copy output-layer rows of a pretrained CTC model (e.g. Omnilingual ASR CTC, which already saw Fon) for every
+    symbol both vocabularies share: blank <- its blank token, unk <- its unk, space <- its word separator.
+
+    With `unit: nfc_cp` every Fon symbol exists in the Omnilingual vocabulary, so the restricted head is an exact
+    copy of the pretrained rows: at step 0 the model is the zero-shot model, with the softmax limited to Fon symbols
+    (the paper fine-tunes low-resource languages from the CTC checkpoint, Omnilingual ASR 2025, §5.7.5)."""
     import unicodedata as ud
 
     import torch
     from transformers import AutoModelForCTC, AutoTokenizer
     src_tok = AutoTokenizer.from_pretrained(hf_ctc_name)
     src = AutoModelForCTC.from_pretrained(hf_ctc_name)
-    W, b = src.lm_head.weight.data, src.lm_head.bias.data
+    lin = getattr(src, "ctc_head", None) or src.lm_head                     # OmniASR v2: ctc_head; wav2vec2: lm_head
+    W, b = lin.weight.data, lin.bias.data
     vocab = src_tok.get_vocab()
-    hits = 0
+    blank_id = getattr(src.config, "blank_token_id", None)
+    if blank_id is None:
+        blank_id = src_tok.pad_token_id
+    space_key = " " if " " in vocab else "|"
+    hits, missing = 0, []
     with torch.no_grad():
         for i, s in enumerate(tok.itos):
-            key = src_tok.pad_token if i == 0 else ("|" if s == " " else s)
-            j = vocab.get(key, vocab.get(ud.normalize("NFC", key)))
+            if i == tok.blank_id:
+                j = blank_id
+            elif i == tok.unk_id:
+                j = vocab.get(src_tok.unk_token)
+            else:
+                key = space_key if s == " " else s
+                j = vocab.get(key, vocab.get(ud.normalize("NFC", key)))
             if j is not None and W.shape[1] == model.head.weight.shape[1]:
                 model.head.weight[i] = W[j]; model.head.bias[i] = b[j]; hits += 1
-    print(f"init_head_from_pretrained: {hits}/{len(tok)} rows copied from {hf_ctc_name}")
+            else:
+                missing.append(s)
+    print(f"init_head_from_pretrained: {hits}/{len(tok)} rows copied from {hf_ctc_name}"
+          + (f"; random rows for {missing}" if missing else ""))
     del src
 
 

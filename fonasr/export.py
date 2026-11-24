@@ -36,9 +36,11 @@ def export_onnx(model: CTCModel, feature_extractor, out_dir: str | Path, opset: 
     model = model.float().eval().cpu()
     model.aux_head = None; model.inter_layers = ()
     name = feature_extractor.model_input_names[0]            # "input_features" (w2v-BERT) or "input_values"
-    dummy = feature_extractor([torch.zeros(16000 * 3).numpy()], sampling_rate=16000, return_tensors="pt")[name]
+    dummy = feature_extractor([torch.randn(16000 * 3).numpy()], sampling_rate=16000, return_tensors="pt")[name]
     fp32 = out / "model.fp32.onnx"
-    dyn = {"x": {0: "batch", 1: "time"}, "logp": {0: "batch", 1: "frames"}}
+    # time axis: input_features (w2v-BERT) [B, T, 160] -> 1; input_values [B, T] (wav2vec2) or [B, 1, T] (OmniASR) -> last
+    t_axis = 1 if name == "input_features" else dummy.ndim - 1
+    dyn = {"x": {0: "batch", t_axis: "time"}, "logp": {0: "batch", 1: "frames"}}
     torch.onnx.export(_ExportWrapper(model, name), (dummy,), str(fp32), input_names=["x"], output_names=["logp"],
                       dynamic_axes=dyn, opset_version=opset, dynamo=False)
     feature_extractor.save_pretrained(out)
@@ -46,7 +48,10 @@ def export_onnx(model: CTCModel, feature_extractor, out_dir: str | Path, opset: 
         return fp32
     from onnxruntime.quantization import QuantType, quantize_dynamic
     int8 = out / "model.int8.onnx"
-    quantize_dynamic(str(fp32), str(int8), weight_type=QuantType.QInt8, per_channel=True)
+    # MatMul/Gemm only: quantised convolutions (ConvInteger) have no CPU kernel for some shapes (OmniASR's CNN front
+    # end fails to load) and are known to hurt accuracy; the convolutions are a small share of the weights anyway.
+    quantize_dynamic(str(fp32), str(int8), weight_type=QuantType.QInt8, per_channel=True,
+                     op_types_to_quantize=["MatMul", "Gemm"])
     fp32.unlink()
     for extra in out.glob("model.fp32.onnx*"):
         extra.unlink()

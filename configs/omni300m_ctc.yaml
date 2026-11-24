@@ -1,3 +1,4 @@
+# SUPERSEDED by configs/omni300m_v2.yaml (official hf-audio port of the v2 checkpoint). Kept for reference.
 # OMNILINGUAL ASR CTC-300M (Meta, Apache-2.0, Fon = fon_Latn is in its training languages). ~325 M params,
 # int8 ~350 MB. wav2vec2-style CNN front end + 24-layer transformer @ 50 Hz.
 # The paper recommends fine-tuning low-resource languages from the CTC checkpoint (not the SSL one).

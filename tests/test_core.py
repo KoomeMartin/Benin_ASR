@@ -24,7 +24,7 @@ def test_official_example():
 
 
 def test_tokenizer_roundtrip_preserves_syllables():
-    for unit in ("nfd", "nfc"):
+    for unit in ("nfd", "nfc", "nfc_cp"):
         targets = [make_target(s) for s in SENTS]
         tok = CharTokenizer.build(targets, unit, min_count=1)
         for t in targets:
@@ -39,6 +39,15 @@ def test_nfc_units_are_shorter():
     t = make_target(SENTS[3])
     nfd = CharTokenizer.build([t], "nfd", 1); nfc = CharTokenizer.build([t], "nfc", 1)
     assert len(nfc.encode(t)) < len(nfd.encode(t))
+
+
+def test_nfc_cp_units_match_omnilingual_tokens():
+    # Omnilingual writes Fon as NFC code points: precomposed é/ǒ, but ɔ/ɛ + a separate combining tone mark
+    from fonasr.text import text_form
+    tok = CharTokenizer.build([make_target(s) for s in SENTS], "nfc_cp", 1)
+    assert all(len(s) == 1 for s in tok.itos[2:]), tok.itos
+    assert tok.encode(make_target("ɖé"))[1] == tok.stoi["é"]
+    assert text_form("nfc_cp") == "NFC" and text_form("nfd") == "NFD"
 
 
 def test_tone_free():

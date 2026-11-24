@@ -42,7 +42,31 @@ from fonasr.data import _resolve  # noqa: E402
 from fonasr.text import CharTokenizer  # noqa: E402
 
 
-def load_backend(system: Path):
+RAW_WAVE_FE = ("OmniASRFeatureExtractor", "Wav2Vec2FeatureExtractor")
+
+
+def load_featurizer(system: Path):
+    """audio (float32, 16 kHz) -> model input. Raw-waveform models only need per-utterance normalisation, done here in
+    numpy: no transformers import at inference (faster loading, less RAM). w2v-BERT fbanks use the HF extractor."""
+    cfg = json.loads((system / "preprocessor_config.json").read_text())
+    kind = cfg.get("feature_extractor_type", "")
+    if kind in RAW_WAVE_FE:
+        omni, norm = kind.startswith("OmniASR"), cfg.get("do_normalize", True)
+        eps = 1e-5 if omni else 1e-7      # same epsilons as the HF extractors
+
+        def feat(a):
+            a = a.astype(np.float32)
+            if norm:
+                a = (a - a.mean()) / np.sqrt(a.var() + eps)
+            return a[None, None] if omni else a[None]     # OmniASR: [B, 1, T]; wav2vec2: [B, T]
+        return feat, "input_values"
+    from transformers import AutoFeatureExtractor
+    fe = AutoFeatureExtractor.from_pretrained(system)
+    name = fe.model_input_names[0]
+    return (lambda a: fe(a, sampling_rate=16000, return_tensors="np")[name].astype(np.float32)), name
+
+
+def load_backend(system: Path, name: str):
     onnx_path = system / "model.int8.onnx"
     if onnx_path.exists():
         import onnxruntime as ort
@@ -55,7 +79,6 @@ def load_backend(system: Path):
     import torch
     torch.set_num_threads(THREADS)
     model = torch.load(system / "model.int8.pt", weights_only=False).eval()
-    name = json.loads((system / "preprocessor_config.json").read_text()).get("model_input_names", ["input_features"])[0]
 
     def run(x):
         with torch.inference_mode():
@@ -76,11 +99,9 @@ def main():
     system = Path(a.system)
     t0 = time.perf_counter()
 
-    from transformers import AutoFeatureExtractor
-    fe = AutoFeatureExtractor.from_pretrained(system)
-    name = fe.model_input_names[0]
+    featurize, name = load_featurizer(system)
     tok = CharTokenizer.load(system / "tokenizer.json")
-    run = load_backend(system)
+    run = load_backend(system, name)
     dec_cfg = json.loads((system / "decode.json").read_text()) if (system / "decode.json").exists() else {}
     decoder = None
     if dec_cfg.get("beam_width", 1) > 1:
@@ -108,8 +129,7 @@ def main():
         for piece in split_long(audio, a.max_chunk_s):
             if len(piece) < 1600:
                 continue
-            x = fe(piece, sampling_rate=16000, return_tensors="np")[name].astype(np.float32)
-            parts.append(run(x))
+            parts.append(run(featurize(piece)))
         if not parts:
             results[r["id"]] = ""; continue
         logp = np.concatenate(parts)

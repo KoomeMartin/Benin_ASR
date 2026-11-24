@@ -29,24 +29,75 @@ ENCODER_DEFAULTS = {   # SpecAugment + dropout, applied inside the HF encoder du
 }
 
 
+OMNI_TYPES = ("omniasr_ctc",)   # Omnilingual ASR CTC checkpoints (transformers >= 5.24), e.g. hf-audio/omniasr-ctc-300m-v2
+
+
+def is_omni(encoder) -> bool:
+    """OmniASR audio tower: CNN `subsampling`, `layers`, and a LayerNorm applied AFTER the last layer."""
+    return hasattr(encoder, "subsampling") and hasattr(encoder, "layers") and hasattr(encoder, "layer_norm")
+
+
 def load_encoder(name: str, keep_layers: int | None = None, overrides: dict | None = None):
     from transformers import AutoConfig, AutoModel
     cfg = AutoConfig.from_pretrained(name)
-    for k, v in {**ENCODER_DEFAULTS, **(overrides or {})}.items():
-        if hasattr(cfg, k):
-            setattr(cfg, k, v)
-    enc = AutoModel.from_pretrained(name, config=cfg)
+    if cfg.model_type in OMNI_TYPES:
+        # Encoder = the audio tower of the CTC checkpoint (already fine-tuned with CTC on 1,600+ languages).
+        # Keep the checkpoint's own dropout/layerdrop unless the config overrides them explicitly.
+        from transformers import AutoModelForCTC
+        for k, v in (overrides or {}).items():
+            if hasattr(cfg.audio_config, k):
+                setattr(cfg.audio_config, k, v)
+        enc = AutoModelForCTC.from_pretrained(name, config=cfg).model.audio_tower
+    else:
+        for k, v in {**ENCODER_DEFAULTS, **(overrides or {})}.items():
+            if hasattr(cfg, k):
+                setattr(cfg, k, v)
+        enc = AutoModel.from_pretrained(name, config=cfg)
     if keep_layers:
         prune_layers(enc, keep_layers)
     return enc
 
 
+def _layer_list(enc):
+    return enc.layers if is_omni(enc) else enc.encoder.layers
+
+
 def prune_layers(enc, keep: int):
-    layers = enc.encoder.layers
+    layers = _layer_list(enc)
     if keep < len(layers):
-        enc.encoder.layers = nn.ModuleList(list(layers)[:keep])
+        pruned = nn.ModuleList(list(layers)[:keep])
+        if is_omni(enc):
+            enc.layers = pruned
+        else:
+            enc.encoder.layers = pruned
         enc.config.num_hidden_layers = keep
     return enc
+
+
+def freeze_frontend(enc) -> None:
+    """Freeze the CNN front end (standard wav2vec2-family recipe)."""
+    if hasattr(enc, "freeze_feature_encoder"):
+        enc.freeze_feature_encoder()
+    elif is_omni(enc):
+        for p in enc.subsampling.parameters():
+            p.requires_grad_(False)
+
+
+def _time_mask_hook(module, args, output):
+    """SpecAugment-style time masking on the CNN output (OmniASR has none built in): `prob` of the frames are
+    zeroed in spans of `length` frames (HF semantics: n_spans = prob * T / length). Training mode only."""
+    prob, length = getattr(module, "_fon_time_mask", (0.0, 10))
+    if not module.training or prob <= 0:
+        return output
+    b, t, _ = output.shape
+    n_spans = int(prob * t / length + torch.rand(()).item())
+    if n_spans == 0 or t <= length:
+        return output
+    starts = torch.randint(0, t - length, (b, n_spans), device=output.device)
+    idx = starts[..., None] + torch.arange(length, device=output.device)
+    mask = torch.zeros(b, t, dtype=torch.bool, device=output.device)
+    mask.scatter_(1, idx.reshape(b, -1), True)
+    return output.masked_fill(mask[..., None], 0.0)
 
 
 class CTCModel(nn.Module):
@@ -59,10 +110,24 @@ class CTCModel(nn.Module):
         self.head = nn.Linear(d, vocab_size)
         self.aux_head = nn.Linear(d, aux_vocab_size) if aux_vocab_size else None
         self.inter_layers = tuple(inter_layers)
-        self.inter_norm = nn.LayerNorm(encoder.config.hidden_size) if self.inter_layers else None
+        # OmniASR applies its own LayerNorm after the last layer: InterCTC reuses it, so that a model truncated at an
+        # InterCTC layer computes exactly what that loss trained. Other encoders get a separate inter_norm.
+        self.inter_post_ln = is_omni(encoder)
+        self.inter_norm = nn.LayerNorm(encoder.config.hidden_size) if self.inter_layers and not self.inter_post_ln else None
         self.final_norm = nn.Identity()   # becomes inter_norm after truncating at an InterCTC layer
         self.meta = {"vocab_size": vocab_size, "aux_vocab_size": aux_vocab_size, "inter_layers": list(self.inter_layers),
                      "final_norm": False}
+
+    def set_time_mask(self, prob: float, length: int = 10) -> None:
+        """Time masking for encoders without built-in SpecAugment (OmniASR). Persisted only for training."""
+        if is_omni(self.encoder):
+            self.encoder.subsampling._fon_time_mask = (float(prob), int(length))
+            if not getattr(self.encoder.subsampling, "_fon_hooked", False):
+                self.encoder.subsampling.register_forward_hook(_time_mask_hook)
+                self.encoder.subsampling._fon_hooked = True
+
+    def _inter_norm(self, h):
+        return self.encoder.layer_norm(h) if self.inter_post_ln else self.inter_norm(h)
 
     def output_lengths(self, attention_mask, n_frames):
         if attention_mask is None:
@@ -79,11 +144,13 @@ class CTCModel(nn.Module):
         out = self.encoder(**inputs, output_hidden_states=want_hidden)
         h = self.final_norm(out.last_hidden_state)
         res = {"logits": self.head(self.drop(h))}
-        res["lengths"] = self.output_lengths(inputs.get("attention_mask"), h.shape[1])
+        frame_mask = getattr(out, "attention_mask", None)        # OmniASR returns its frame-level mask
+        res["lengths"] = frame_mask.sum(-1).long() if frame_mask is not None \
+            else self.output_lengths(inputs.get("attention_mask"), h.shape[1])
         if with_aux and self.aux_head is not None:
             res["aux_logits"] = self.aux_head(self.drop(h))
         if want_hidden:
-            res["inter_logits"] = [self.head(self.drop(self.inter_norm(out.hidden_states[k]))) for k in self.inter_layers]
+            res["inter_logits"] = [self.head(self.drop(self._inter_norm(out.hidden_states[k]))) for k in self.inter_layers]
         return res
 
     # ---------------------------------------------------------------- persistence
@@ -110,7 +177,7 @@ class CTCModel(nn.Module):
         import copy
         s = copy.deepcopy(self)
         prune_layers(s.encoder, keep)
-        if keep in s.inter_layers:      # the shared head was trained on inter_norm(h_keep): keep that path
+        if keep in s.inter_layers and not s.inter_post_ln:   # head was trained on inter_norm(h_keep): keep that path
             s.final_norm = copy.deepcopy(s.inter_norm); s.meta["final_norm"] = True
         s.inter_layers = tuple(k for k in s.inter_layers if k < keep)
         s.meta["inter_layers"] = list(s.inter_layers)

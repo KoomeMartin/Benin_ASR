@@ -1,6 +1,6 @@
 # training (GPU) and inference (CPU) — pin versions once a run works and record them in the README
 torch>=2.3
-transformers>=4.48
+transformers>=5.24     # 5.24.0 is the first release with OmniASR (hf-audio/omniasr-ctc-*-v2)
 soundfile
 scipy
 numpy

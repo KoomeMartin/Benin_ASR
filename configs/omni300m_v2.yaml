@@ -1,0 +1,39 @@
+# OMNILINGUAL ASR CTC-300M v2 (Meta, Apache-2.0), official Transformers port: hf-audio/omniasr-ctc-300m-v2
+# (needs transformers >= 5.24.0). Fon (fon_Latn) is in its training languages: zero-shot it already writes Fon
+# words correctly, but tones on only ~12 % of syllables (references: ~45 %). Fine-tuning has to teach the tones.
+#
+# Recipe = the paper's advice for low-resource languages (Omnilingual ASR 2025, §5.1 and §5.7.5):
+#   * fine-tune from the CTC checkpoint, NOT the SSL one ("CTC-seeded models consistently outperformed
+#     w2v2-seeded models at the 300M and 1B scales", with 5K instead of 30K steps; "converge within 10K steps");
+#   * lr 1e-5, tri-stage schedule (10 % warm-up, 40 % hold, exponential decay).
+#   * keep the pretrained CTC head: unit nfc_cp makes every Fon symbol an existing Omnilingual token, so the head
+#     rows are copied exactly (step 0 == zero-shot model, softmax restricted to Fon symbols). No frozen-encoder
+#     warm-up is needed because nothing is random. The head gets 10x the encoder lr: tone rows must move most.
+# Size/speed: int8 ~350 MB, encoder RTF ~0.48 on one laptop core (README); re-measure after export.
+data:
+  sources: [reliable, religious]         # trusted tones first; add uncertain once a teacher has scored it
+  religious_val_books: [2SA]
+model:
+  encoder: hf-audio/omniasr-ctc-300m-v2
+  init_head_from: hf-audio/omniasr-ctc-300m-v2
+  keep_layers: null
+  unit: nfc_cp
+  aux: false                              # turn on (with uncertain data) in a later run
+  inter_layers: []                        # [16] or [18] if the 24-layer model turns out too slow on CPU
+  freeze_feature_encoder: true
+  overrides: {mask_time_prob: 0.05, mask_time_length: 10}   # dropout/layerdrop: the checkpoint's own values
+train:
+  max_steps: 10000
+  lr_encoder: 1.0e-5
+  lr_head: 1.0e-4
+  warmup_steps: 1000
+  hold_frac: 0.4
+  freeze_encoder_steps: 0
+  batch_seconds: 160                      # T4 16 GB, fp16, gradient checkpointing; ~320 s of audio per update
+  grad_accum: 2
+  aux_weight: 0.0
+  inter_weight: 0.0
+  source_weights: {religious: 0.6}
+  eval_every: 1000
+  eval_max_utts: 800
+  keep_last: 3

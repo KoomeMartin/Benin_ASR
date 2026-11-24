@@ -63,6 +63,16 @@ Findings that shaped the design:
 
 ## Strategy
 
+**Main track (since 2026-11-24): Omnilingual ASR CTC-300M v2** (`hf-audio/omniasr-ctc-300m-v2`, Apache-2.0,
+transformers ≥ 5.24, config `omni300m_v2`). It is an encoder-only CTC model (CNN front end → 24 Transformer layers →
+one linear layer over characters; no decoder), already trained on Fon. Zero-shot it writes the right syllables but
+tones on only ~12 % of syllables (references ~45 %). We fine-tune it from the CTC checkpoint with its head kept
+(`unit: nfc_cp` maps every Fon symbol to an existing Omnilingual token), lr 1e-5, as the paper recommends for
+low-resource languages. The notebook guards against wasted runs: run plan printed first, smoke configs never reach
+export/test, REF/HYP printed at every eval, and a quality gate (no export unless validation beats zero-shot).
+
+**Backup track (w2v-BERT 2.0):**
+
 1. **Teacher** (accurate, not frugal): full w2v-BERT 2.0 (MIT), trained on trusted tones (reliable + religious), with InterCTC at layers 12 and 16.
 2. **Use the uncertain 198 h automatically.** The teacher scores every clip:
    - drop clips whose words disagree;
@@ -113,3 +123,5 @@ Allowed (commercial use OK): **w2v-BERT 2.0 (MIT)**, **Omnilingual ASR (Apache-2
 | Date | Model | Data | Decode | cWER general | cWER religious | blend | size / RTF |
 |---|---|---|---|---|---|---|---|
 | — | starter w2v-BERT 2.0 (organisers) | 18 h reliable | greedy | 20.6 % (val) | — | LB 21.8 % | not frugal |
+| 2026-11-24 | omniASR-CTC-300M v1 (aadel4 port), zero-shot | none | greedy | — | — | submitted | tones on 12 % of syllables (refs 45 %) |
+| 2026-11-24 | smoke config left as default (6-layer w2v-BERT, 200 steps, 2 h) | 2 h | beam + LM | — | — | submitted by mistake | 153 MB, RTF 0.29, RAM 1.98 GB; output mostly bare vowels |

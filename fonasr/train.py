@@ -260,7 +260,7 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
     return model
 
 
-def validate(model, tok, fe, valid_df, device, max_utts=None):
+def validate(model, tok, fe, valid_df, device, max_utts=None, show: int = 3):
     df = valid_df
     if max_utts and len(df) > max_utts:   # stratified: keep the general/religious mix
         import pandas as pd
@@ -268,6 +268,10 @@ def validate(model, tok, fe, valid_df, device, max_utts=None):
                         for _, g in valid_df.groupby("domain")])
     lps = predict_logprobs(model, df, fe, device)
     hyps = greedy_texts(lps, tok)
+    # Guard: always look at a few outputs. A model that only emits blanks/vowels is visible here in minutes,
+    # long before any export or test transcription.
+    for ref, hyp in list(zip(df.transcription, hyps))[:show]:
+        print(f"   REF: {ref}\n   HYP: {hyp}")
     m = evaluate(df.transcription.tolist(), hyps, df.domain.tolist())
     from .data import TEST_MIX
     for k in ("wWER", "cWER"):

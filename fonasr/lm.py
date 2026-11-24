@@ -17,13 +17,15 @@ from pathlib import Path
 import pandas as pd
 
 
-def write_corpus(df: pd.DataFrame, path: str | Path, uncertain_policy: str = "notone_dedup") -> Path:
+def write_corpus(df: pd.DataFrame, path: str | Path, uncertain_policy: str = "notone_dedup", form: str = "NFD") -> Path:
     """Write one normalised sentence per line. Uncertain transcripts have trustworthy words but doubtful tones;
     by default they are kept (the LM mostly learns word order; tones of frequent words are dominated by the
-    reliable/religious counts)."""
+    reliable/religious counts). `form` must be the Unicode form the CTC tokenizer emits (`text.text_form(unit)`):
+    NFC for `nfc_cp` (Omnilingual), NFD otherwise; a mismatch makes every word with a tone out-of-vocabulary."""
+    import unicodedata as ud
     path = Path(path)
     texts = df.target if uncertain_policy != "drop" else df[df.source != "uncertain"].target
-    lines = [t for t in texts if t.strip()]
+    lines = [ud.normalize(form, t) for t in texts if t.strip()]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"LM corpus: {len(lines):,} sentences, {sum(len(l.split()) for l in lines):,} words -> {path}")
     return path

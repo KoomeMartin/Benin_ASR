@@ -14,6 +14,12 @@ Unit choice (`unit=`):
 * ``nfc``  – tone fused into the vowel where Unicode has a precomposed form; ``ɔ́/ɛ́`` have none, so we map each
              (vowel, tone) pair to a private single token instead. Gives one token per toned vowel (shorter targets,
              tone and vowel decided jointly). Worth an ablation: literature on Yoruba/Vietnamese is mixed.
+* ``nfc_cp`` – the target in Unicode NFC, one token per code point: ``é ǒ`` are single (precomposed) tokens,
+             ``ɔ́ ɛ̀`` stay letter + combining mark. This is exactly how Omnilingual ASR's character vocabulary writes
+             Fon, so every symbol maps to a row of its pretrained CTC head (no randomly initialised outputs).
+
+Decoded text is the concatenation of the symbols: NFD for ``nfd``/``nfc``, NFC for ``nfc_cp``. The KenLM corpus must
+use the same form (`text_form()`), otherwise words with tones are out of vocabulary for the LM.
 """
 from __future__ import annotations
 
@@ -36,10 +42,17 @@ def make_target(text: str, space: str = "tonal") -> str:
     return strip_tones(t) if space == "notone" else t
 
 
+def text_form(unit: str) -> str:
+    """Unicode form of the text a tokenizer of this unit produces (and the LM must be written in)."""
+    return "NFC" if unit == "nfc_cp" else "NFD"
+
+
 def split_units(target: str, unit: str = "nfd") -> list[str]:
     """Split an NFD target into tokens. `nfc` glues each letter with its following combining marks."""
     if unit == "nfd":
         return list(target)
+    if unit == "nfc_cp":
+        return list(ud.normalize("NFC", target))
     out: list[str] = []
     for c in target:
         if ud.category(c).startswith("M") and out and out[-1] != SPACE:
@@ -111,6 +124,6 @@ class CharTokenizer:
 
 def tone_free_tokenizer(tok: CharTokenizer) -> CharTokenizer:
     """Tokenizer for the auxiliary tone-free head: same letters, no tone symbols."""
-    syms = sorted({strip_tones(s) or s for s in tok.itos[2:]} - set(TONE_MARKS) - {""})
+    syms = sorted({strip_tones(ud.normalize("NFD", s)) or s for s in tok.itos[2:]} - set(TONE_MARKS) - {""})
     syms = [s for s in syms if not all(ud.category(c).startswith("M") for c in s)]
     return CharTokenizer(syms, "nfd")
