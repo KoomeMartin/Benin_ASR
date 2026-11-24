@@ -10,7 +10,8 @@ rapidfuzz>=3.9         # official requirements pin 3.14.5; Levenshtein results a
 # LM decoding — install SEPARATELY, without deps (pyctcdecode pins numpy<2, which forces a numpy 1.26 source build
 # on Python 3.13 and breaks Kaggle/Colab images; it works fine with numpy 2):
 #   pip install --no-deps pyctcdecode && pip install "pygtrie>=2.1,<3" cython
-#   git clone https://github.com/kpu/kenlm && cd kenlm
+#   git clone https://github.com/kpu/kenlm /tmp/kenlm-src && cd /tmp/kenlm-src   # keep the clone off sys.path, or
+#                                     # `import kenlm` finds the bare folder and has no kenlm.Model
 #   cython --cplus python/kenlm.pyx -o python/kenlm.cpp     # regenerate: the shipped .cpp fails on Python 3.13
 #   pip install --no-build-isolation .
 onnx
