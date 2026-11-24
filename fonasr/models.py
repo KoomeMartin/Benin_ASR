@@ -1,0 +1,156 @@
+"""CTC model on a pretrained speech encoder, built for the frugality budget.
+
+Ideas implemented (each switchable from the config, so they can be ablated):
+
+* **Layer pruning** (`keep_layers`): keep only the first N encoder layers of the SSL model. Probing studies of
+  wav2vec2/HuBERT/w2v-BERT show phonetic content peaks in the middle-upper layers and the top layers are specialised
+  for the pre-training objective, so the top can be dropped before fine-tuning at a small accuracy cost; CPU time
+  scales ~linearly with the number of layers (see scripts/estimate_cpu_rtf.py).
+* **Auxiliary tone-free CTC head** (`aux_weight`): a second linear head trained on targets without vowel tones, on ALL
+  data (incl. uncertain tones). Encoder learns segments from 300+ h, tones only from trusted labels.
+* **Intermediate CTC** (`inter_layers`, Lee & Watanabe 2021): extra CTC loss on intermediate layers through the shared
+  head -> regularises deep encoders and makes the lower layers usable (helps later pruning too).
+* **CTC knowledge distillation** (`kd_weight`): frame-level KL to a bigger fine-tuned teacher with the same frontend
+  and frame rate (e.g. 24-layer teacher -> 12-layer student initialised from the teacher's first 12 layers).
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ENCODER_DEFAULTS = {   # SpecAugment + dropout, applied inside the HF encoder during training
+    "mask_time_prob": 0.05, "mask_time_length": 10, "mask_feature_prob": 0.01, "mask_feature_length": 10,
+    "hidden_dropout": 0.05, "attention_dropout": 0.05, "activation_dropout": 0.0, "feat_proj_dropout": 0.05,
+    "layerdrop": 0.05,
+}
+
+
+def load_encoder(name: str, keep_layers: int | None = None, overrides: dict | None = None):
+    from transformers import AutoConfig, AutoModel
+    cfg = AutoConfig.from_pretrained(name)
+    for k, v in {**ENCODER_DEFAULTS, **(overrides or {})}.items():
+        if hasattr(cfg, k):
+            setattr(cfg, k, v)
+    enc = AutoModel.from_pretrained(name, config=cfg)
+    if keep_layers:
+        prune_layers(enc, keep_layers)
+    return enc
+
+
+def prune_layers(enc, keep: int):
+    layers = enc.encoder.layers
+    if keep < len(layers):
+        enc.encoder.layers = nn.ModuleList(list(layers)[:keep])
+        enc.config.num_hidden_layers = keep
+    return enc
+
+
+class CTCModel(nn.Module):
+    def __init__(self, encoder, vocab_size: int, aux_vocab_size: int = 0, inter_layers=(), head_dropout: float = 0.1):
+        super().__init__()
+        self.encoder = encoder
+        d = encoder.config.hidden_size if not getattr(encoder.config, "add_adapter", False) \
+            else getattr(encoder.config, "output_hidden_size", encoder.config.hidden_size)
+        self.drop = nn.Dropout(head_dropout)
+        self.head = nn.Linear(d, vocab_size)
+        self.aux_head = nn.Linear(d, aux_vocab_size) if aux_vocab_size else None
+        self.inter_layers = tuple(inter_layers)
+        self.inter_norm = nn.LayerNorm(encoder.config.hidden_size) if self.inter_layers else None
+        self.final_norm = nn.Identity()   # becomes inter_norm after truncating at an InterCTC layer
+        self.meta = {"vocab_size": vocab_size, "aux_vocab_size": aux_vocab_size, "inter_layers": list(self.inter_layers),
+                     "final_norm": False}
+
+    def output_lengths(self, attention_mask, n_frames):
+        if attention_mask is None:
+            return None
+        lens = attention_mask.sum(-1)
+        if attention_mask.shape[-1] != n_frames:          # raw-waveform models: mask is on samples
+            lens = self.encoder._get_feat_extract_output_lengths(lens)
+        elif getattr(self.encoder.config, "add_adapter", False):
+            lens = self.encoder._get_feat_extract_output_lengths(lens)
+        return lens.clamp(max=n_frames).long()
+
+    def forward(self, inputs: dict, with_aux: bool = True) -> dict:
+        want_hidden = bool(self.inter_layers) and self.training
+        out = self.encoder(**inputs, output_hidden_states=want_hidden)
+        h = self.final_norm(out.last_hidden_state)
+        res = {"logits": self.head(self.drop(h))}
+        res["lengths"] = self.output_lengths(inputs.get("attention_mask"), h.shape[1])
+        if with_aux and self.aux_head is not None:
+            res["aux_logits"] = self.aux_head(self.drop(h))
+        if want_hidden:
+            res["inter_logits"] = [self.head(self.drop(self.inter_norm(out.hidden_states[k]))) for k in self.inter_layers]
+        return res
+
+    # ---------------------------------------------------------------- persistence
+    def save(self, path: str | Path, extra: dict | None = None):
+        path = Path(path); path.mkdir(parents=True, exist_ok=True)
+        self.encoder.config.save_pretrained(path)
+        torch.save(self.state_dict(), path / "model.pt")
+        (path / "ctc_meta.json").write_text(json.dumps({**self.meta, **(extra or {})}, indent=1))
+
+    @classmethod
+    def load(cls, path: str | Path, map_location="cpu") -> "CTCModel":
+        from transformers import AutoConfig, AutoModel
+        path = Path(path)
+        meta = json.loads((path / "ctc_meta.json").read_text())
+        enc = AutoModel.from_config(AutoConfig.from_pretrained(path))
+        m = cls(enc, meta["vocab_size"], meta.get("aux_vocab_size", 0), meta.get("inter_layers", ()))
+        if meta.get("final_norm"):
+            m.final_norm = nn.LayerNorm(enc.config.hidden_size); m.meta["final_norm"] = True
+        m.load_state_dict(torch.load(path / "model.pt", map_location=map_location))
+        return m
+
+    def truncated(self, keep: int) -> "CTCModel":
+        """Student initialised from this model's first `keep` layers (for distillation / pruning)."""
+        import copy
+        s = copy.deepcopy(self)
+        prune_layers(s.encoder, keep)
+        if keep in s.inter_layers:      # the shared head was trained on inter_norm(h_keep): keep that path
+            s.final_norm = copy.deepcopy(s.inter_norm); s.meta["final_norm"] = True
+        s.inter_layers = tuple(k for k in s.inter_layers if k < keep)
+        s.meta["inter_layers"] = list(s.inter_layers)
+        if not s.inter_layers:
+            s.inter_norm = None
+        return s
+
+
+# -------------------------------------------------------------------- losses
+def _ctc(logits, lengths, targets, target_lengths):
+    """Per-utterance CTC loss normalised by target length (fp32, zero_infinity)."""
+    lp = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)
+    loss = F.ctc_loss(lp, targets, lengths, target_lengths, blank=0, reduction="none", zero_infinity=True)
+    return loss / target_lengths.clamp(min=1)
+
+
+def kd_loss(student_logits, teacher_logits, lengths, T: float = 2.0):
+    """Frame-level KL(teacher || student) on valid frames, scaled by T^2 (Hinton et al. 2015)."""
+    mask = torch.arange(student_logits.shape[1], device=lengths.device)[None] < lengths[:, None]
+    s = F.log_softmax(student_logits.float() / T, -1)
+    t = F.softmax(teacher_logits.float() / T, -1)
+    kl = (t * (torch.log(t + 1e-9) - s)).sum(-1)
+    return (kl * mask).sum() / mask.sum() * T * T
+
+
+def compute_loss(out: dict, batch: dict, aux_weight=0.3, inter_weight=0.3, teacher_logits=None, kd_weight=0.0, kd_T=2.0):
+    lens = out["lengths"]
+    w = batch["w_tonal"]
+    main = _ctc(out["logits"], lens, batch["labels"], batch["label_lengths"])
+    main = (main * w).sum() / w.sum().clamp(min=1e-6)
+    total, logs = main, {"ctc": main.item()}
+    if "aux_logits" in out and aux_weight > 0:
+        aux = _ctc(out["aux_logits"], lens, batch["aux_labels"], batch["aux_label_lengths"]).mean()
+        total = (1 - aux_weight) * total + aux_weight * aux; logs["aux"] = aux.item()
+    if out.get("inter_logits") and inter_weight > 0:
+        inter = torch.stack([(_ctc(l, lens, batch["labels"], batch["label_lengths"]) * w).sum() / w.sum().clamp(min=1e-6)
+                             for l in out["inter_logits"]]).mean()
+        total = (1 - inter_weight) * total + inter_weight * inter; logs["inter"] = inter.item()
+    if teacher_logits is not None and kd_weight > 0:
+        kd = kd_loss(out["logits"], teacher_logits, lens, kd_T)
+        total = total + kd_weight * kd; logs["kd"] = kd.item()
+    logs["loss"] = total.item()
+    return total, logs

@@ -1,0 +1,15 @@
+# training (GPU) and inference (CPU) — pin versions once a run works and record them in the README
+torch>=2.3
+transformers>=4.48
+soundfile
+scipy
+numpy
+pandas
+pyyaml
+rapidfuzz==3.14.5      # official score.py pins this
+pyctcdecode
+https://github.com/kpu/kenlm/archive/master.zip
+onnx
+onnxruntime
+psutil
+wandb                  # optional

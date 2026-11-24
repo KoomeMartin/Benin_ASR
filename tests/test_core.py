@@ -1,0 +1,93 @@
+"""Fast checks of the text / metric / data layers (no GPU, no transformers needed).
+
+    python -m pytest tests -q      or      python tests/test_core.py
+"""
+import sys
+import unicodedata as ud
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from fonasr.data import DurationBatchSampler  # noqa: E402
+from fonasr.metrics import corpus_syllable_wer, edit_distance, weighted_syllable_wer  # noqa: E402
+from fonasr.official import syllabify  # noqa: E402
+from fonasr.text import CharTokenizer, make_target, tone_free_tokenizer  # noqa: E402
+
+SENTS = ["Un nɔ́ ɖu nǔ", "Mǐ ná yi gbɛ̀ ń", "Kɔ́xojí, ɖ'é mɛ !", "Vǐ kpɛví malɛnu ví lɛ́ɛ tɔn atɔn bo dó jálábu."]
+
+
+def test_official_example():
+    assert syllabify("Un nɔ́ ɖu nǔ") == "un nɔ1 ɖu nu3"
+
+
+def test_tokenizer_roundtrip_preserves_syllables():
+    for unit in ("nfd", "nfc"):
+        targets = [make_target(s) for s in SENTS]
+        tok = CharTokenizer.build(targets, unit, min_count=1)
+        for t in targets:
+            ids = tok.encode(t)
+            # insert blanks between every token so repeats survive the CTC collapse
+            path = [x for i in ids for x in (i, 0)]
+            assert tok.decode(path) == t, (unit, t, tok.decode(path))
+            assert syllabify(tok.decode(path)) == syllabify(t)
+
+
+def test_nfc_units_are_shorter():
+    t = make_target(SENTS[3])
+    nfd = CharTokenizer.build([t], "nfd", 1); nfc = CharTokenizer.build([t], "nfc", 1)
+    assert len(nfc.encode(t)) < len(nfd.encode(t))
+
+
+def test_tone_free():
+    t = make_target("Mǐ ná yi gbɛ̀ ń", "notone")
+    assert t == ud.normalize("NFD", "mi na yi gbɛ ń")      # tone on a consonant is part of the letter
+    tok = CharTokenizer.build([make_target(s) for s in SENTS], "nfd", 1)
+    aux = tone_free_tokenizer(tok)
+    assert "́" not in aux.itos and "̌" not in aux.itos
+
+
+def test_metrics():
+    assert edit_distance(list("abc"), list("abd")) == 1
+    assert weighted_syllable_wer(SENTS, SENTS) == 0.0
+    # one wrong tone = one syllable error, not a word error
+    ref, hyp = "Un nɔ́ ɖu nǔ", "Un nɔ ɖu nǔ"
+    assert abs(corpus_syllable_wer([ref], [hyp]) - 1 / 4) < 1e-9
+    # weighting: errors on a short utterance weigh more than in the corpus average
+    refs = ["a ba ca da ɖa fa ga ha ja ka la ma na", "nɔ́"]
+    hyps = ["a ba ca da ɖa fa ga ha ja ka la ma na", "nɔ"]
+    assert weighted_syllable_wer(refs, hyps) > corpus_syllable_wer(refs, hyps)
+
+
+def test_sampler_budget():
+    rng = np.random.default_rng(0)
+    d = rng.uniform(1, 20, 2000)
+    s = DurationBatchSampler(d, max_seconds=120, max_batch=32, shuffle=True,
+                             sources=np.array(["a"] * 1000 + ["b"] * 1000), source_weights={"b": 0.5})
+    seen = 0
+    for b in s:
+        assert max(d[b]) * len(b) <= 120 + 1e-6 or len(b) == 1
+        seen += len(b)
+    assert 1400 <= seen <= 1600            # source b halved
+
+
+def test_manifest_on_real_csvs():
+    data = ROOT / "data"
+    if not (data / "Train_reliable.csv").exists():
+        return
+    from fonasr.data import load_manifest, split
+    df = load_manifest(data)
+    tr, va = split(df)
+    assert set(va.domain) == {"general", "religious"}
+    assert not set(tr.speaker_id) & set(va[va.source == "reliable"].speaker_id)   # unseen validation voices
+    assert (df.target.str.len() > 0).mean() > 0.999
+    tok = CharTokenizer.build(tr.target.head(20000), "nfd")
+    assert len(tok) < 50
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn(); print("ok", name)

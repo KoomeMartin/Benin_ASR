@@ -1,0 +1,24 @@
+# FRUGAL STUDENT: first 16 (or 12) layers of the fine-tuned teacher, distilled from the full teacher, trained on
+# ALL data incl. filtered/weighted Train_uncertain. Target: int8 ~390 MB, RTF well under 1 on one thread.
+data:
+  sources: [reliable, religious, uncertain]
+  uncertain_scores: outputs/uncertain_scores.csv
+  uncertain: {max_ser_notone: 0.25, max_ter_cond: 0.35, tone_weight: 0.3}
+  max_hours_per_speaker: 4.0
+model:
+  init_from: outputs/teacher/averaged
+  keep_layers: 16
+teacher: outputs/teacher/averaged
+train:
+  max_steps: 30000
+  lr_encoder: 3.0e-5
+  lr_head: 3.0e-4
+  warmup_steps: 1000
+  freeze_encoder_steps: 0
+  batch_seconds: 240
+  grad_accum: 2
+  aux_weight: 0.3
+  kd_weight: 0.5
+  kd_T: 2.0
+  source_weights: {religious: 0.5, uncertain: 1.0}
+  eval_every: 2000

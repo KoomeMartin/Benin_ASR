@@ -1,0 +1,108 @@
+#!/usr/bin/env python
+"""Competition inference entry point (the command given to official/measure_frugality.py).
+
+    python infer.py --csv {csv} --root {root} --output {output} --system system/ [--syllabify]
+
+Reads `id, audio_path`, writes `id, transcription` (plain tone-marked Fongbe; pass --syllabify to write the Zindi
+`ID, Target` format directly). Designed for the eliminatory limits: ONE thread, offline, <= 2 GB RAM:
+* threads pinned to 1 before numpy/torch/onnxruntime are imported;
+* utterances processed one at a time (no padding waste), long files split at silences (bounded attention memory);
+* ONNX Runtime int8 model, or a torch int8 fallback; greedy or KenLM beam decoding as set in system/decode.json.
+"""
+import os
+
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "ONNXRUNTIME_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1"); os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import argparse  # noqa: E402
+import csv  # noqa: E402
+import json  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fonasr.audio import load_audio, split_long  # noqa: E402
+from fonasr.data import _resolve  # noqa: E402
+from fonasr.text import CharTokenizer  # noqa: E402
+
+
+def load_backend(system: Path):
+    onnx_path = system / "model.int8.onnx"
+    if onnx_path.exists():
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1; so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
+        return lambda x: sess.run(None, {"x": x})[0][0]
+    import torch
+    torch.set_num_threads(1)
+    model = torch.load(system / "model.int8.pt", weights_only=False).eval()
+    name = json.loads((system / "preprocessor_config.json").read_text()).get("model_input_names", ["input_features"])[0]
+
+    def run(x):
+        with torch.inference_mode():
+            return torch.log_softmax(model({name: torch.from_numpy(x)}, with_aux=False)["logits"], -1)[0].numpy()
+    return run
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csv", required=True); ap.add_argument("--root", required=True); ap.add_argument("--output", required=True)
+    ap.add_argument("--system", default=str(Path(__file__).resolve().parent / "system"))
+    ap.add_argument("--syllabify", action="store_true", help="write ID,Target with syllabify() applied")
+    ap.add_argument("--max-chunk-s", type=float, default=20.0)
+    a = ap.parse_args()
+    system = Path(a.system)
+    t0 = time.perf_counter()
+
+    from transformers import AutoFeatureExtractor
+    fe = AutoFeatureExtractor.from_pretrained(system)
+    name = fe.model_input_names[0]
+    tok = CharTokenizer.load(system / "tokenizer.json")
+    run = load_backend(system)
+    dec_cfg = json.loads((system / "decode.json").read_text()) if (system / "decode.json").exists() else {}
+    decoder = None
+    if dec_cfg.get("beam_width", 1) > 1:
+        from fonasr.decode import beam, build_beam_decoder
+        lm = system / "lm.bin"
+        unigrams = (system / "unigrams.txt").read_text(encoding="utf-8").split() if (system / "unigrams.txt").exists() else None
+        decoder = build_beam_decoder(tok, str(lm) if lm.exists() else None, dec_cfg.get("alpha", 0.5),
+                                     dec_cfg.get("beta", 1.0), unigrams)
+    print(f"loaded in {time.perf_counter() - t0:.1f} s", file=sys.stderr)
+
+    rows = list(csv.DictReader(open(a.csv, encoding="utf-8-sig")))
+    results = {}
+    for r in rows:
+        audio = load_audio(_resolve(Path(a.root) / r["audio_path"]))
+        parts = []
+        for piece in split_long(audio, a.max_chunk_s):
+            if len(piece) < 1600:
+                continue
+            x = fe(piece, sampling_rate=16000, return_tensors="np")[name].astype(np.float32)
+            parts.append(run(x))
+        if not parts:
+            results[r["id"]] = ""; continue
+        logp = np.concatenate(parts)
+        if decoder is not None:
+            results[r["id"]] = beam(logp, decoder, dec_cfg["beam_width"])
+        else:
+            results[r["id"]] = tok.decode(logp.argmax(-1))
+
+    with open(a.output, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        if a.syllabify:
+            from fonasr.official import syllabify
+            w.writerow(["ID", "Target"]); w.writerows((r["id"], syllabify(results[r["id"]])) for r in rows)
+        else:
+            w.writerow(["id", "transcription"]); w.writerows((r["id"], results[r["id"]]) for r in rows)
+    print(f"{len(rows)} utterances in {time.perf_counter() - t0:.1f} s", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

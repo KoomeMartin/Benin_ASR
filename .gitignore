@@ -1,0 +1,25 @@
+# --- Competition data: CONFIDENTIAL, "no redistribution, deletion required at the end" -> never commit ---
+data/
+*.csv
+*.tar
+*.wav
+*.flac
+audio/
+# official scripts and starter are part of the confidential release: kept locally in official/, not in git
+official/
+# --- outputs / models ---
+outputs/
+system/
+*.pt
+*.bin
+*.arpa
+*.onnx
+*.safetensors
+wandb/
+kenlm/
+# --- python / notebooks ---
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+.env

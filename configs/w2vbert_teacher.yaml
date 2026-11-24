@@ -1,0 +1,27 @@
+# TEACHER: full 24-layer w2v-BERT 2.0 (MIT). Too slow for the CPU limit (int8 ~1.5 RTF on 1 thread), but it is
+#  (1) the judge that scores Train_uncertain (scripts/score_uncertain.py),
+#  (2) the KD teacher and the weight initialisation of the pruned student.
+# Trained on trusted tones only (reliable + religious) so it does not inherit uncertain tones.
+# InterCTC at layers 12 and 16 makes the first 12/16 layers directly usable as a student after truncation.
+data:
+  sources: [reliable, religious]
+  religious_val_books: [2SA]
+model:
+  encoder: facebook/w2v-bert-2.0
+  keep_layers: null
+  unit: nfd
+  aux: true
+  inter_layers: [12, 16]
+  overrides: {mask_time_prob: 0.05, mask_time_length: 10, mask_feature_prob: 0.01, layerdrop: 0.05}
+train:
+  max_steps: 30000          # ~10 epochs of 140 h at 8 min of audio per step
+  lr_encoder: 5.0e-5
+  lr_head: 1.0e-3
+  warmup_steps: 1500
+  freeze_encoder_steps: 1000
+  batch_seconds: 240        # A100-40GB; use ~120 on a T4 with grad_accum 4
+  grad_accum: 2
+  aux_weight: 0.2
+  inter_weight: 0.3
+  source_weights: {religious: 0.6}
+  eval_every: 2000

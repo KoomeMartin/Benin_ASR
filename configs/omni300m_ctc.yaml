@@ -1,0 +1,31 @@
+# OMNILINGUAL ASR CTC-300M (Meta, Apache-2.0, Fon = fon_Latn is in its training languages). ~325 M params,
+# int8 ~350 MB. wav2vec2-style CNN front end + 24-layer transformer @ 50 Hz.
+# The paper recommends fine-tuning low-resource languages from the CTC checkpoint (not the SSL one).
+# Official weights are fairseq2-only; `aadel4/omniASR-CTC-300M` is a COMMUNITY conversion to HF Wav2Vec2ForCTC:
+# validate it first (notebook section 4: zero-shot transcription of validation clips must look like Fon).
+data:
+  sources: [reliable, religious, uncertain]
+  uncertain_scores: null      # set to outputs/uncertain_scores.csv once a teacher has scored the data
+  uncertain: {tone_weight: 0.3}
+model:
+  encoder: aadel4/omniASR-CTC-300M
+  init_head_from: aadel4/omniASR-CTC-300M   # copy output rows of shared letters from the pretrained Fon-aware head
+  keep_layers: null
+  unit: nfd
+  aux: true
+  inter_layers: [16]
+  freeze_feature_encoder: true
+  overrides: {mask_time_prob: 0.05, mask_time_length: 10, mask_feature_prob: 0.0, layerdrop: 0.05,
+              hidden_dropout: 0.05, attention_dropout: 0.05, feat_proj_dropout: 0.05}
+train:
+  max_steps: 30000
+  lr_encoder: 5.0e-5
+  lr_head: 5.0e-4
+  warmup_steps: 1500
+  freeze_encoder_steps: 500
+  batch_seconds: 320
+  grad_accum: 1
+  aux_weight: 0.3
+  inter_weight: 0.2
+  source_weights: {religious: 0.6}
+  eval_every: 2000

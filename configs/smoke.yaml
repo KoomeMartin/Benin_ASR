@@ -1,0 +1,15 @@
+# Pipeline smoke test: ~2 h of reliable data, a few hundred steps. Run this first on any new machine.
+data:
+  sources: [reliable]
+  limit_hours: 2
+model:
+  encoder: facebook/w2v-bert-2.0
+  keep_layers: 6
+train:
+  max_steps: 200
+  warmup_steps: 50
+  freeze_encoder_steps: 20
+  eval_every: 100
+  eval_max_utts: 100
+  batch_seconds: 80
+  num_workers: 2
