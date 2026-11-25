@@ -69,7 +69,9 @@ one linear layer over characters; no decoder), already trained on Fon. Zero-shot
 tones on only ~12 % of syllables (references ~45 %). We fine-tune it from the CTC checkpoint with its head kept
 (`unit: nfc_cp` maps every Fon symbol to an existing Omnilingual token), lr 1e-5, as the paper recommends for
 low-resource languages. The notebook guards against wasted runs: run plan printed first, smoke configs never reach
-export/test, REF/HYP printed at every eval, and a quality gate (no export unless validation beats zero-shot).
+export/test, REF/HYP printed at every eval, a quality gate (no export unless validation beats zero-shot), and a session clock:
+training is capped so LM + export fit in Kaggle's 12 h, and test transcription saves each utterance and stops before
+the limit (`SYSTEM_FROM = "auto"` in a new session finishes it).
 
 **Backup track (w2v-BERT 2.0):**
 
@@ -126,3 +128,4 @@ Allowed (commercial use OK): **w2v-BERT 2.0 (MIT)**, **Omnilingual ASR (Apache-2
 | 2026-11-24 | omniASR-CTC-300M v1 (aadel4 port), zero-shot | none | greedy | — | — | submitted | tones on 12 % of syllables (refs 45 %) |
 | 2026-11-24 | smoke config left as default (6-layer w2v-BERT, 200 steps, 2 h) | 2 h | beam + LM | — | — | submitted by mistake | 153 MB, RTF 0.29, RAM 1.98 GB; output mostly bare vowels |
 | 2026-11-25 | omniasr-ctc-300m-v2, stage 1, **only 500 steps** (lr still warming up, ≤ 5e-6) | reliable + religious | greedy | 34.6 % | 18.8 % | — | val TSER 29.3 %, blend 29.5 %. 21 s/step: T4 ran *emulated* bf16 (fixed: fp16 on sm < 8) |
+| 2026-11-25 | omniasr-ctc-300m-v2, stage 1, 10 h budget (fp16) | reliable + religious | int8 ONNX + KenLM 4-gram, beam 16 | **TSER 18.2 %** (200 utts, `measure_frugality.py`) | — | — | official `score` 0.145. Test transcription (4 shards, RTF ≈ 0.59 each) was killed at the 12 h limit, half done → session clock + resumable stage 12 added |

@@ -95,6 +95,9 @@ def main():
     ap.add_argument("--threads", type=int, default=1, help="CPU threads (1 = competition setting)")
     ap.add_argument("--shard", default=None, help="K/N: only process rows K, K+N, K+2N... (parallel runs)")
     ap.add_argument("--log-every", type=int, default=500, help="progress line every N utterances (0 = off)")
+    ap.add_argument("--checkpoint", default=None,
+                    help="append each `id,transcription` here as soon as it is decoded, and skip ids already in it "
+                         "(a stopped run loses nothing; not used by the competition command)")
     a = ap.parse_args()
     system = Path(a.system)
     t0 = time.perf_counter()
@@ -116,13 +119,23 @@ def main():
     if a.shard:
         k, n = (int(v) for v in a.shard.split("/"))
         rows = rows[k::n]
-    results = {}
+    results, ckpt = {}, None
+    if a.checkpoint:
+        if Path(a.checkpoint).exists():
+            for row in csv.reader(open(a.checkpoint, encoding="utf-8", newline="")):
+                if len(row) == 2:
+                    results[row[0]] = row[1]
+        ckpt_f = open(a.checkpoint, "a", encoding="utf-8", newline="")
+        ckpt = csv.writer(ckpt_f)
+    todo = [r for r in rows if r["id"] not in results]
+    if len(todo) < len(rows):
+        print(f"{len(rows) - len(todo):,} utterances already in {a.checkpoint}", file=sys.stderr)
     t_start, audio_s = time.perf_counter(), 0.0
-    for i, r in enumerate(rows):
+    for i, r in enumerate(todo):
         if a.log_every and i and i % a.log_every == 0:
             el = time.perf_counter() - t_start
-            print(f"{i:,}/{len(rows):,} utts  {audio_s / 3600:.2f} h audio  RTF {el / max(audio_s, 1e-9):.3f}  "
-                  f"ETA {el / i * (len(rows) - i) / 60:.0f} min", file=sys.stderr, flush=True)
+            print(f"{i:,}/{len(todo):,} utts  {audio_s / 3600:.2f} h audio  RTF {el / max(audio_s, 1e-9):.3f}  "
+                  f"ETA {el / i * (len(todo) - i) / 60:.0f} min", file=sys.stderr, flush=True)
         audio = load_audio(_resolve(Path(a.root) / r["audio_path"]))
         audio_s += len(audio) / 16000
         parts = []
@@ -131,12 +144,13 @@ def main():
                 continue
             parts.append(run(featurize(piece)))
         if not parts:
-            results[r["id"]] = ""; continue
-        logp = np.concatenate(parts)
-        if decoder is not None:
-            results[r["id"]] = beam(logp, decoder, dec_cfg["beam_width"])
+            results[r["id"]] = ""
+        elif decoder is not None:
+            results[r["id"]] = beam(np.concatenate(parts), decoder, dec_cfg["beam_width"])
         else:
-            results[r["id"]] = tok.decode(logp.argmax(-1))
+            results[r["id"]] = tok.decode(np.concatenate(parts).argmax(-1))
+        if ckpt is not None:
+            ckpt.writerow([r["id"], results[r["id"]]]); ckpt_f.flush()
 
     with open(a.output, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
