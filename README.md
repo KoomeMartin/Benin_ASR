@@ -125,3 +125,4 @@ Allowed (commercial use OK): **w2v-BERT 2.0 (MIT)**, **Omnilingual ASR (Apache-2
 | — | starter w2v-BERT 2.0 (organisers) | 18 h reliable | greedy | 20.6 % (val) | — | LB 21.8 % | not frugal |
 | 2026-11-24 | omniASR-CTC-300M v1 (aadel4 port), zero-shot | none | greedy | — | — | submitted | tones on 12 % of syllables (refs 45 %) |
 | 2026-11-24 | smoke config left as default (6-layer w2v-BERT, 200 steps, 2 h) | 2 h | beam + LM | — | — | submitted by mistake | 153 MB, RTF 0.29, RAM 1.98 GB; output mostly bare vowels |
+| 2026-11-25 | omniasr-ctc-300m-v2, stage 1, **only 500 steps** (lr still warming up, ≤ 5e-6) | reliable + religious | greedy | 34.6 % | 18.8 % | — | val TSER 29.3 %, blend 29.5 %. 21 s/step: T4 ran *emulated* bf16 (fixed: fp16 on sm < 8) |

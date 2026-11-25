@@ -160,6 +160,30 @@ def average_checkpoints(paths: list[Path]) -> dict:
     return avg
 
 
+def amp_dtype_for(device) -> torch.dtype:
+    """bf16 only where the GPU has it in hardware (Ampere+, sm >= 8). `torch.cuda.is_bf16_supported()` also returns
+    True on T4/V100 (sm 7.x) because bf16 can be *emulated* there, which made training ~3x slower: use fp16 + scaler."""
+    if device.type != "cuda":
+        return torch.float32
+    return torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
+
+
+def fit_schedule_to_budget(cfg: TrainConfig, step: int, spent_s: float) -> None:
+    """After the first steps, shrink max_steps (and warm-up / eval interval with it) so the WHOLE tri-stage schedule,
+    decay included, fits the time budget. Otherwise a budget stop lands mid-warm-up with the lr never decayed."""
+    per_step = spent_s / max(step, 1)
+    affordable = step + int(0.9 * (cfg.time_budget_h * 3600 - spent_s) / per_step)   # 10 % kept for evals
+    if affordable >= cfg.max_steps:
+        print(f"time budget: {cfg.max_steps} steps fit ({per_step:.1f} s/step)")
+        return
+    old = (cfg.max_steps, cfg.warmup_steps, cfg.eval_every)
+    cfg.max_steps = max(affordable, step + 100)
+    cfg.warmup_steps = min(cfg.warmup_steps, max(step + 1, int(0.1 * cfg.max_steps)))
+    cfg.eval_every = min(cfg.eval_every, max(200, cfg.max_steps // 8))
+    print(f"time budget: {per_step:.1f} s/step -> max_steps {old[0]} -> {cfg.max_steps}, warm-up {old[1]} -> "
+          f"{cfg.warmup_steps}, eval every {old[2]} -> {cfg.eval_every}", flush=True)
+
+
 def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train_df, valid_df, cfg: TrainConfig,
           teacher: CTCModel | None = None):
     torch.manual_seed(cfg.seed); np.random.seed(cfg.seed)
@@ -170,10 +194,15 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
     model.to(device)
     if teacher is not None:
         teacher.to(device).eval().half() if device.type == "cuda" else teacher.eval()
-    if cfg.grad_checkpointing and hasattr(model.encoder, "gradient_checkpointing_enable"):
-        model.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    amp_dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and amp_dtype == torch.float16)
+    if cfg.grad_checkpointing:   # renamed in transformers 5.x (old name removed in v6); keyword renamed too
+        if hasattr(model.encoder, "activation_checkpointing_enable"):
+            model.encoder.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        elif hasattr(model.encoder, "gradient_checkpointing_enable"):
+            model.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    amp_dtype = amp_dtype_for(device)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
+    if device.type == "cuda":
+        print(f"GPU {torch.cuda.get_device_name(device)}, AMP {str(amp_dtype).replace('torch.', '')}", flush=True)
 
     head_params = [p for n, p in model.named_parameters() if not n.startswith("encoder.")]
     enc_params = [p for n, p in model.named_parameters() if n.startswith("encoder.") and p.requires_grad]
@@ -193,12 +222,17 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
 
     step, micro, best, t0, logs_acc, saved = 0, 0, float("inf"), time.time(), [], []
     epoch_times = []
+    wait_s, t_last, t_win, audio_s = 0.0, time.time(), time.time(), 0.0   # throughput: data wait vs compute
+    durations = train_df.duration.values
     model.train()
     while step < cfg.max_steps:
         e0 = time.time()
         loader = DataLoader(ds, batch_sampler=sampler, collate_fn=collate, num_workers=cfg.num_workers,
                             persistent_workers=False, pin_memory=device.type == "cuda")
+        t_last = time.time()
         for batch in loader:
+            wait_s += time.time() - t_last
+            audio_s += float(durations[batch["idx"]].sum())
             frozen = step < cfg.freeze_encoder_steps
             for p in enc_params:
                 p.requires_grad_(not frozen)
@@ -214,20 +248,31 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
             scaler.scale(loss / cfg.grad_accum).backward()
             logs_acc.append(logs); micro += 1
             if micro % cfg.grad_accum:
+                t_last = time.time()
                 continue
             scaler.unscale_(opt)
             gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); sched.step(); step += 1
 
+            if cfg.time_budget_h and step == 100:   # measured speed -> fit the whole schedule into the budget
+                fit_schedule_to_budget(cfg, step, time.time() - t0)
+            if cfg.time_budget_h and step % 100 == 0 and step < cfg.max_steps:
+                spent = time.time() - t0             # fallback: stop if the next 100 steps + a final eval do not fit
+                if spent + 1.1 * spent / step * 100 + 600 > cfg.time_budget_h * 3600:
+                    print("time budget reached at step", step); cfg.max_steps = step
             if step % 100 == 0:
                 mean = {k: float(np.mean([l[k] for l in logs_acc if k in l])) for k in logs_acc[-1]}
                 lr = sched.get_last_lr()
+                win = time.time() - t_win
                 print(f"step {step:6d}/{cfg.max_steps} " + " ".join(f"{k} {v:.3f}" for k, v in mean.items())
-                      + f" gnorm {float(gnorm):.2f} lr {lr[0]:.2e} {(time.time() - t0) / 60:6.1f} min", flush=True)
+                      + f" gnorm {float(gnorm):.2f} lr {lr[0]:.2e} {(time.time() - t0) / 60:6.1f} min"
+                      + f" | {win / 100:.1f} s/step, data wait {wait_s / win:.0%}, {audio_s / win:.0f}x real time",
+                      flush=True)
                 if run:
                     run.log({**{f"train/{k}": v for k, v in mean.items()}, "lr": lr[0], "gnorm": float(gnorm)}, step=step)
-                logs_acc = []
+                logs_acc = []; wait_s, audio_s, t_win = 0.0, 0.0, time.time()
             if step % cfg.eval_every == 0 or step >= cfg.max_steps:
+                ev0 = time.time()
                 metrics = validate(model, tok, feature_extractor, valid_df, device, cfg.eval_max_utts)
                 print(f"[eval {step}] {format_metrics(metrics)}", flush=True)
                 if run:
@@ -240,13 +285,10 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
                     best = score; model.save(out / "best", {"step": step, **metrics})
                     tok.save(out / "best" / "tokenizer.json"); feature_extractor.save_pretrained(out / "best")
                 model.train()
+                t_win += time.time() - ev0                     # eval time is not part of the training throughput
             if step >= cfg.max_steps:
                 break
-            if cfg.time_budget_h and step % 100 == 0:   # stop early enough to run one more eval + averaging
-                spent = time.time() - t0
-                per_step = spent / step
-                if spent + 1.2 * per_step * cfg.eval_every > cfg.time_budget_h * 3600:
-                    print("time budget reached at step", step); cfg.max_steps = step
+            t_last = time.time()
         epoch_times.append(time.time() - e0)
 
     if len(saved) > 1:   # checkpoint averaging of the last K evaluations

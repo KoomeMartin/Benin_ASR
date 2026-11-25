@@ -1,0 +1,33 @@
+# STAGE 2 of the Omnilingual track: continue from the stage-1 model (omni300m_v2) on ALL the data.
+# The 24-layer Omnilingual model already fits the CPU budget, so there is no pruning here: "student" = the same
+# model, trained further with Train_uncertain added AUTOMATICALLY (rules: filtering/weighting allowed, editing not):
+#   * the stage-1 model scores every uncertain clip (notebook stage 7 / scripts/score_uncertain.py);
+#   * clips whose words disagree (ser_notone > 0.25) are dropped;
+#   * clips whose tones disagree (ter_cond > 0.35) get tonal-loss weight 0, the rest 0.3 (fonasr.data.uncertain_policy).
+# Lower lr than stage 1 (we start from a fine-tuned model) and a short warm-up.
+# The notebook sets: model.init_from, data.uncertain_scores, train.time_budget_h.
+data:
+  sources: [reliable, religious, uncertain]
+  religious_val_books: [2SA]
+  uncertain_scores: null
+  uncertain: {max_ser_notone: 0.25, max_ter_cond: 0.35, tone_weight: 0.3}
+  max_hours_per_speaker: 4.0            # 78 uncertain voices for 198 h: cap so a few speakers do not dominate
+model:
+  init_from: null
+  unit: nfc_cp
+  aux: false
+  overrides: {mask_time_prob: 0.05, mask_time_length: 10}
+train:
+  max_steps: 10000                      # shrunk automatically to fit the time budget
+  lr_encoder: 5.0e-6
+  lr_head: 5.0e-5
+  warmup_steps: 300
+  hold_frac: 0.4
+  freeze_encoder_steps: 0
+  batch_seconds: 160
+  grad_accum: 2
+  aux_weight: 0.0
+  source_weights: {religious: 0.5, uncertain: 0.5}
+  eval_every: 1000
+  eval_max_utts: 800
+  keep_last: 3

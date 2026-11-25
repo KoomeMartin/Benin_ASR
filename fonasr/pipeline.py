@@ -72,10 +72,17 @@ def build_tokenizers(train_df, cfg: dict, out_dir: str | Path | None = None):
 
 def build_model(cfg: dict, tok: CharTokenizer, aux: CharTokenizer | None):
     m = cfg["model"]
-    if m.get("init_from"):   # continue from a fine-tuned CTCModel (e.g. teacher -> pruned student)
+    if m.get("init_from"):   # continue from a fine-tuned CTCModel (resume, stage 2, teacher -> pruned student)
         model = CTCModel.load(m["init_from"])
         if m.get("keep_layers"):
             model = model.truncated(m["keep_layers"])
+        if m.get("freeze_feature_encoder", True):
+            freeze_frontend(model.encoder)
+        if is_omni(model.encoder):
+            ov = m.get("overrides") or {}
+            model.set_time_mask(ov.get("mask_time_prob", ENCODER_DEFAULTS["mask_time_prob"]),
+                                ov.get("mask_time_length", ENCODER_DEFAULTS["mask_time_length"]))
+        print(f"model: continued from {m['init_from']} -> {sum(p.numel() for p in model.parameters()) / 1e6:.0f} M parameters")
         return model
     enc = load_encoder(m["encoder"], m["keep_layers"], m["overrides"])
     if m.get("freeze_feature_encoder", True):
