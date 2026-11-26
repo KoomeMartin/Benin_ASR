@@ -29,7 +29,7 @@ def beam(log_probs: np.ndarray, decoder, beam_width: int = 16, prune_logp: float
 
 def tune_lm_weights(logps: list[np.ndarray], refs: list[str], tok: CharTokenizer, kenlm_path: str, unigrams=None,
                     alphas=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0), betas=(0.0, 0.5, 1.0, 2.0), beam_width: int = 16,
-                    max_utts: int = 600, metric: str = "cWER"):
+                    max_utts: int = 600, metric: str = "wWER"):
     """Grid search of LM weight (alpha) and word insertion bonus (beta) on validation log-probs."""
     from .metrics import corpus_syllable_wer, weighted_syllable_wer
     score_fn = corpus_syllable_wer if metric == "cWER" else weighted_syllable_wer

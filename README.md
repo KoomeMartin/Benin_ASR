@@ -58,8 +58,8 @@ Findings that shaped the design:
 * **47 % of syllables carry a written tone.** Among them, high dominates; rising is about 1/4 of high; low is rare (~1 % of syllables). A model that drops tones loses about half the syllables. The tone digits are what the metric checks.
 * **~3.3 syllables/s and ~12 CTC tokens/s.** A 50 Hz encoder suits character CTC. Studies show character CTC breaks below 25 Hz, so do not cut the frame rate further without switching to larger units.
 * **Validation text almost never appears in training text** (0.2 %). An n-gram LM therefore helps through word statistics, not memorised sentences.
-* Validation mirrors the test: unseen voices (`recommended_validation`) **plus** a held-out Bible book (2SA). Each is scored separately and blended 68/32 (`cWER_blend`) for checkpoint selection.
-* **Metric ambiguity:** the organisers say `score.py`'s TSER (corpus syllable error rate) equals the leaderboard value, while Zindi's text describes √length weighting. Both are logged (`cWER` and `wWER`). Selection uses `cWER` by default; confirm with your first two leaderboard submissions (`fonasr/metrics.py`).
+* Validation mirrors the test: unseen voices (`recommended_validation`) **plus** a held-out Bible book (2SA). Each is scored separately and blended 68/32 (`wWER_blend`) for checkpoint selection.
+* **Leaderboard metric (Zindi update, 2026-11-25):** each utterance's syllable edit distance ÷ its reference syllables, averaged with √length weights. An empty prediction scores 1, and insertions can push the score above 1. This is `wWER` in `fonasr/metrics.py`. It drives checkpoint selection, the choice between stage-1 and stage-2 models, the quality gate and LM weight tuning. `cWER` (= `score.py`'s TSER) is still logged as a diagnostic. The first leaderboard form left out the ÷ length, which is why early scores looked like 18 or 24.
 
 ## Strategy
 
@@ -129,3 +129,4 @@ Allowed (commercial use OK): **w2v-BERT 2.0 (MIT)**, **Omnilingual ASR (Apache-2
 | 2026-11-24 | smoke config left as default (6-layer w2v-BERT, 200 steps, 2 h) | 2 h | beam + LM | — | — | submitted by mistake | 153 MB, RTF 0.29, RAM 1.98 GB; output mostly bare vowels |
 | 2026-11-25 | omniasr-ctc-300m-v2, stage 1, **only 500 steps** (lr still warming up, ≤ 5e-6) | reliable + religious | greedy | 34.6 % | 18.8 % | — | val TSER 29.3 %, blend 29.5 %. 21 s/step: T4 ran *emulated* bf16 (fixed: fp16 on sm < 8) |
 | 2026-11-25 | omniasr-ctc-300m-v2, stage 1, 10 h budget (fp16) | reliable + religious | int8 ONNX + KenLM 4-gram, beam 16 | **TSER 18.2 %** (200 utts, `measure_frugality.py`) | — | — | official `score` 0.145. Test transcription (4 shards, RTF ≈ 0.59 each) was killed at the 12 h limit, half done → session clock + resumable stage 12 added |
+| 2026-11-26 | same model, test finished in a second session | | | | | **LB 0.13** (new metric) | 0 empty lines; tones on 46 % of syllables (references 47 %). Leaders ≈ 0.06 |

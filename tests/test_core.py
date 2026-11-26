@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from fonasr.data import DurationBatchSampler  # noqa: E402
-from fonasr.metrics import corpus_syllable_wer, edit_distance, weighted_syllable_wer  # noqa: E402
+from fonasr.metrics import corpus_syllable_wer, edit_distance, selection_score, weighted_syllable_wer  # noqa: E402
 from fonasr.official import syllabify  # noqa: E402
 from fonasr.text import CharTokenizer, make_target, tone_free_tokenizer  # noqa: E402
 
@@ -68,6 +68,14 @@ def test_metrics():
     refs = ["a ba ca da ɖa fa ga ha ja ka la ma na", "nɔ́"]
     hyps = ["a ba ca da ɖa fa ga ha ja ka la ma na", "nɔ"]
     assert weighted_syllable_wer(refs, hyps) > corpus_syllable_wer(refs, hyps)
+    # leaderboard metric (Zindi update): sum(sqrt(L) * edits / L) / sum(sqrt(L)); empty output = 1, can exceed 1
+    w = (13 ** 0.5 * 0 + 1 * 1) / (13 ** 0.5 + 1)
+    assert abs(weighted_syllable_wer(refs, hyps) - w) < 1e-9
+    assert weighted_syllable_wer(SENTS, [""] * len(SENTS)) == 1.0
+    assert weighted_syllable_wer(["nɔ́"], ["nɔ́ nɔ́ nɔ́"]) == 2.0
+    # model choice: leaderboard metric first, older metas (TSER only) still comparable
+    assert selection_score({"wWER_blend": 0.1, "wWER": 0.2, "TSER": 0.3}) == 0.1
+    assert selection_score({"TSER": 0.3}) == 0.3 and selection_score({}) == float("inf")
 
 
 def test_sampler_budget():

@@ -1,14 +1,12 @@
 """Local evaluation that mirrors the leaderboard.
 
-Two readings of the leaderboard metric exist, so both are computed:
-
-* ``cWER`` — corpus syllable error rate = sum(edits_i) / sum(ref_syllables_i). The organisers' README states that
-  official/score.py's TSER (this quantity, without its cap at 1) "gives the same value" as the leaderboard, and their
-  baseline numbers (~21 %) are rates. **Default for checkpoint selection.**
-* ``wWER`` — sqrt-length weighted mean of per-utterance rates, sum(sqrt(L_i) * WER_i) / sum(sqrt(L_i)), our reading of
-  the Zindi "weighted WER" text. (Zindi's guide literally writes sum(edits_i * sqrt(L_i)) / sum(sqrt(L_i)), which is
-  not a rate and cannot produce ~21 % on ~25-syllable utterances, so we do not use that form.)
-Compare both against your first leaderboard submissions and keep the one that tracks it.
+* ``wWER`` — **the leaderboard metric** (Zindi update, 2026-11-25): each utterance's syllable edit distance divided by
+  its number of reference syllables, then averaged with sqrt-length weights:
+  sum(sqrt(L_i) * edits_i / L_i) / sum(sqrt(L_i)). Empty predictions score 1; insertions can push it above 1.
+  **Used for checkpoint selection, model choice and LM tuning.** (The leaderboard first used the un-normalised form
+  sum(edits_i * sqrt(L_i)) / sum(sqrt(L_i)), which is why early scores looked like 18 or 24.)
+* ``cWER`` — corpus syllable error rate = sum(edits_i) / sum(ref_syllables_i) = official/score.py's TSER without its cap.
+  Kept as a diagnostic: it weights long utterances more than the leaderboard does.
 
 Always report the general (unseen voices) and religious (held-out book) parts separately: the test is ~68 % general /
 32 % religious by utterance count, and the two behave very differently.
@@ -82,6 +80,17 @@ def evaluate(refs: list[str], hyps: list[str], groups: list[str] | None = None) 
             out[f"wWER_{g}"] = weighted_syllable_wer(r, h)
             out[f"cWER_{g}"] = corpus_syllable_wer(r, h)
     return out
+
+
+SELECTION_KEYS = ("wWER_blend", "wWER", "TSER", "cWER")   # leaderboard metric first; older metas may lack it
+
+
+def selection_score(m: dict, keys: Sequence[str] = SELECTION_KEYS) -> float:
+    """The number models are compared on (lower is better): the first of `keys` present in a metrics/meta dict."""
+    for k in keys:
+        if isinstance(m.get(k), (int, float)):
+            return float(m[k])
+    return float("inf")
 
 
 def format_metrics(m: dict) -> str:

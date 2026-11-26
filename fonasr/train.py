@@ -55,7 +55,7 @@ class TrainConfig:
     grad_checkpointing: bool = True
     seed: int = 2026
     wandb_project: str | None = None
-    select_metric: str = "cWER"      # "cWER" (corpus rate = official TSER) or "wWER" (sqrt-weighted); see metrics.py
+    select_metric: str = "wWER"      # "wWER" (the leaderboard metric) or "cWER" (corpus rate = TSER); see metrics.py
 
 
 class SpeechSet(Dataset):
