@@ -84,7 +84,9 @@ the limit (`SYSTEM_FROM = "auto"` in a new session finishes it).
    An **auxiliary tone-free CTC head** still learns segments from all of it. Automatic filtering is allowed; manual correction is not.
 3. **Frugal student**: the teacher's first 16 (or 12) layers. InterCTC already trained them to emit CTC, and the truncated model reproduces that path exactly. Fine-tune on all data with **frame-level KD** from the teacher.
    - Parallel track: **Omnilingual ASR CTC-300M** (Apache-2.0, already saw Fon), fine-tuned directly.
-4. **KenLM 4-gram** on the training transcriptions, decoded with beam search; alpha/beta tuned on validation.
+4. **KenLM 4-gram** on the training transcriptions, decoded with beam search (`fonasr.decode.tune_decoder`):
+   alpha × beta grid (negative beta included: insertions are unbounded in the metric) at beam 16 on 800 validation
+   utterances, then the best 3 pairs × beam 16/32/64 on 2,000. The smallest beam within 0.001 of the best wins.
 5. **int8 ONNX** (MatMul only), utterances processed one at a time and long audio split at silences. Checked with the organisers' `measure_frugality.py`.
 
 Training details (`fonasr/train.py`):

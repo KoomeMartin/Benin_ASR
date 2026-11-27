@@ -100,11 +100,17 @@ def uncertain_policy(df: pd.DataFrame, max_ser_notone=0.25, max_ter_cond=0.35, t
     return df
 
 
-def speaker_cap(df: pd.DataFrame, max_hours_per_speaker: float | None, seed=0) -> pd.DataFrame:
-    """Cap very prolific voices so the model sees more voice diversity per step (the test is 60 unseen voices)."""
+def speaker_cap(df: pd.DataFrame, max_hours_per_speaker: float | None, seed=0,
+                sources=("uncertain",)) -> pd.DataFrame:
+    """Cap very prolific voices so the model sees more voice diversity per step (the test is 60 unseen voices).
+    Only clips of `sources` are capped: the Bible reader (religious, one voice, 37 h) is a third of the test and its
+    share is set by `train.source_weights` instead. Capping it (first stage-2 run) cut it to 4 h and religious
+    validation got worse (wWER 0.081 -> 0.088)."""
     if not max_hours_per_speaker:
         return df
-    parts = []
+    keep = df[~df.source.isin(sources)] if "source" in df else df.iloc[:0]
+    df = df[df.source.isin(sources)] if "source" in df else df
+    parts = [keep]
     for _, g in df.groupby("speaker_id"):
         g = g.sample(frac=1.0, random_state=seed)
         parts.append(g[g.duration.cumsum() <= max_hours_per_speaker * 3600])

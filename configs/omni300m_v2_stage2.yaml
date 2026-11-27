@@ -11,7 +11,7 @@ data:
   religious_val_books: [2SA]
   uncertain_scores: null
   uncertain: {max_ser_notone: 0.25, max_ter_cond: 0.35, tone_weight: 0.3}
-  max_hours_per_speaker: 4.0            # 78 uncertain voices for 198 h: cap so a few speakers do not dominate
+  max_hours_per_speaker: 4.0            # uncertain voices only (78 voices, up to 21 h each): 198 h -> 105 h
 model:
   init_from: null
   unit: nfc_cp
