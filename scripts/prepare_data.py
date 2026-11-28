@@ -3,6 +3,9 @@
 
 Default source: the organisers' public Google Cloud Storage bucket https://storage.googleapis.com/fongbe/
 (no account or token needed). Fallback: `--source hf` (Hugging Face dataset, needs HF_TOKEN).
+`--source auto` (default) tries, in order: archives already on disk (`--archives-dir`, e.g. a private Kaggle dataset
+holding the .tar files), the GCS bucket, then Hugging Face if HF_TOKEN is set.
+(2026-11-28: the bucket answers 403 Forbidden to every request, listing and files alike.)
 
     python scripts/prepare_data.py --data-dir data --sources reliable religious test          # ~19 GB
     python scripts/prepare_data.py --data-dir data --sources uncertain --stream --flac         # extract on the fly
@@ -29,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 BUCKET = "https://storage.googleapis.com/fongbe/"
-HF_REPO = "JaimeMaLangue-Zindi/JML-Hackathon-fon-asr-data"
+HF_REPO = "JaimeMaLangue/JML-Hackathon-fon-asr-data"
 PREFIX = {"reliable": "audio_train_reliable_", "uncertain": "audio_train_uncertain_",
           "religious": "audio_train_religious_", "test": "audio_test_"}
 SUBDIR = {"reliable": "train_reliable", "uncertain": "train_uncertain", "religious": "train_religious", "test": "test"}
@@ -97,22 +100,54 @@ def sha256(path, chunk=1 << 20):
     return h.hexdigest()
 
 
+def choose_source(local: dict, sources) -> str:
+    """auto: local archives if every requested source has some, else GCS if it answers, else HF with a token."""
+    import os
+    if local and all(any(n.startswith(PREFIX[s]) for n in local) for s in sources):
+        return "local"
+    try:
+        urllib.request.urlopen(BUCKET, timeout=30).read(200)
+        return "gcs"
+    except Exception as e:
+        gcs_error = e
+    if os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+        print(f"GCS bucket unavailable ({gcs_error}); trying Hugging Face {HF_REPO}")
+        return "hf"
+    raise SystemExit(
+        f"NO AUDIO SOURCE: the GCS bucket {BUCKET} answers {gcs_error}, no HF_TOKEN is set, and no archives were found "
+        f"in {list(map(str, local.values()))[:3] or 'the --archives-dir folders'}. "
+        f"Fix one of: (1) request access to the Hugging Face dataset {HF_REPO} with your account, then add the "
+        f"secret HF_TOKEN (Kaggle: Add-ons -> Secrets); (2) attach a private Kaggle dataset with the .tar archives; "
+        f"(3) check the Zindi data page / discussions for the new download location.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--sources", nargs="+", default=["reliable", "religious", "test"], choices=list(PREFIX))
     ap.add_argument("--max-archives", type=int, help="per source, for quick experiments")
-    ap.add_argument("--source", choices=["gcs", "hf"], default="gcs")
+    ap.add_argument("--source", choices=["auto", "local", "gcs", "hf"], default="auto")
+    ap.add_argument("--archives-dir", nargs="*", default=[],
+                    help="folders searched (recursively) for the .tar archives before any download")
     ap.add_argument("--stream", action="store_true", help="extract while downloading (gcs only)")
     ap.add_argument("--flac", action="store_true")
     a = ap.parse_args()
     root = Path(a.data_dir); root.mkdir(parents=True, exist_ok=True)
 
-    if a.source == "gcs":
+    local = {}
+    for d in a.archives_dir:
+        for t in Path(d).rglob("*.tar") if Path(d).exists() else []:
+            local.setdefault(t.name, t)
+    if a.source == "auto":
+        a.source = choose_source(local, a.sources)
+    if a.source == "local":
+        listing = {n: t.stat().st_size for n, t in local.items()}
+    elif a.source == "gcs":
         listing = list_bucket()
     else:
         from huggingface_hub import HfApi
-        listing = {f: None for f in HfApi().list_repo_files(HF_REPO, repo_type="dataset")}
+        listing = {f.path: getattr(f, "size", None) for f in HfApi().list_repo_tree(HF_REPO, repo_type="dataset")}
+    print(f"audio source: {a.source} ({len(listing)} files listed)")
     free = shutil.disk_usage(root).free / 1e9
     print(f"free disk in {root}: {free:.0f} GB")
 
@@ -124,7 +159,9 @@ def main():
             marker = root / (arc + ".done")
             if marker.exists():
                 print("  already extracted:", arc); continue
-            if a.source == "gcs" and a.stream:
+            if a.source == "local":
+                extract(local[arc], root)
+            elif a.source == "gcs" and a.stream:
                 with urllib.request.urlopen(BUCKET + arc, timeout=120) as r:
                     extract(r, root, stream=True)
             elif a.source == "gcs":
