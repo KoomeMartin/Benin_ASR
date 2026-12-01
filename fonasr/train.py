@@ -168,10 +168,11 @@ def amp_dtype_for(device) -> torch.dtype:
     return torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
 
 
-def fit_schedule_to_budget(cfg: TrainConfig, step: int, spent_s: float) -> None:
+def fit_schedule_to_budget(cfg: TrainConfig, step: int, spent_s: float, per_step: float | None = None) -> None:
     """After the first steps, shrink max_steps (and warm-up / eval interval with it) so the WHOLE tri-stage schedule,
-    decay included, fits the time budget. Otherwise a budget stop lands mid-warm-up with the lr never decayed."""
-    per_step = spent_s / max(step, 1)
+    decay included, fits the time budget. Otherwise a budget stop lands mid-warm-up with the lr never decayed.
+    `per_step` = measured time of an UNFROZEN step (frozen-encoder steps skip the encoder backward and are faster)."""
+    per_step = per_step or spent_s / max(step, 1)
     affordable = step + int(0.9 * (cfg.time_budget_h * 3600 - spent_s) / per_step)   # 10 % kept for evals
     if affordable >= cfg.max_steps:
         print(f"time budget: {cfg.max_steps} steps fit ({per_step:.1f} s/step)")
@@ -221,6 +222,7 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
         run = wandb.init(project=cfg.wandb_project, config=asdict(cfg), dir=str(out))
 
     step, micro, best, t0, logs_acc, saved = 0, 0, float("inf"), time.time(), [], []
+    t_unfrozen, per_step = t0, None      # speed is measured on the first 100 steps AFTER the encoder is unfrozen
     epoch_times = []
     wait_s, t_last, t_win, audio_s = 0.0, time.time(), time.time(), 0.0   # throughput: data wait vs compute
     durations = train_df.duration.values
@@ -254,11 +256,14 @@ def train(model: CTCModel, tok: CharTokenizer, aux_tok, feature_extractor, train
             gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); sched.step(); step += 1
 
-            if cfg.time_budget_h and step == 100:   # measured speed -> fit the whole schedule into the budget
-                fit_schedule_to_budget(cfg, step, time.time() - t0)
+            if step == cfg.freeze_encoder_steps:
+                t_unfrozen = time.time()
+            if cfg.time_budget_h and step == cfg.freeze_encoder_steps + 100:   # fit the whole schedule into the budget
+                per_step = (time.time() - t_unfrozen) / 100
+                fit_schedule_to_budget(cfg, step, time.time() - t0, per_step)
             if cfg.time_budget_h and step % 100 == 0 and step < cfg.max_steps:
                 spent = time.time() - t0             # fallback: stop if the next 100 steps + a final eval do not fit
-                if spent + 1.1 * spent / step * 100 + 600 > cfg.time_budget_h * 3600:
+                if spent + 1.1 * max(per_step or 0, spent / step) * 100 + 600 > cfg.time_budget_h * 3600:
                     print("time budget reached at step", step); cfg.max_steps = step
             if step % 100 == 0:
                 mean = {k: float(np.mean([l[k] for l in logs_acc if k in l])) for k in logs_acc[-1]}

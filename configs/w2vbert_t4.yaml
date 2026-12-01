@@ -1,0 +1,30 @@
+# w2v-BERT 2.0 (facebook/w2v-bert-2.0, MIT, 580 M) fine-tuned with CTC on a Kaggle T4 (16 GB), one stage per session.
+# Unlike Omnilingual it never saw Fon transcripts: its CTC head starts random, so a higher lr than omni300m_v2 and a
+# short frozen-encoder warm-up for the head. 24 layers int8 measured RTF ~0.52 (encoder only, 1 Kaggle CPU thread):
+# frugal as is, and InterCTC at 12/16 keeps a truncated 16-layer model (RTF ~0.31) as the fallback.
+# Session 1: this config from scratch. Session 2+: RESUME_FROM = "auto" (no frozen warm-up, short warm-up).
+data:
+  sources: [reliable, religious]
+  religious_val_books: [2SA]
+model:
+  encoder: facebook/w2v-bert-2.0
+  keep_layers: null
+  unit: nfd                   # letters and tone marks as separate symbols (tone decided per vowel)
+  aux: true                   # tone-free auxiliary head: letters also learnt from clips whose tones are doubtful
+  inter_layers: [12, 16]
+  overrides: {mask_time_prob: 0.05, mask_time_length: 10, mask_feature_prob: 0.01, layerdrop: 0.05}
+train:
+  max_steps: 30000            # shrunk automatically to the session's time budget
+  lr_encoder: 5.0e-5          # HF w2v-BERT fine-tuning recipe
+  lr_head: 1.0e-3
+  warmup_steps: 1500
+  freeze_encoder_steps: 300   # head-only warm-up (the head is random); speed is measured after it
+  hold_frac: 0.4
+  batch_seconds: 120          # T4: 120 s of audio per micro-batch x 4 = 8 min of audio per update
+  grad_accum: 4
+  aux_weight: 0.2
+  inter_weight: 0.3
+  source_weights: {religious: 0.6}
+  eval_every: 1000
+  eval_max_utts: 800
+  keep_last: 3
