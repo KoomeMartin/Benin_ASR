@@ -73,7 +73,13 @@ export/test, REF/HYP printed at every eval, a quality gate (no export unless val
 training is capped so LM + export fit in Kaggle's 12 h, and test transcription saves each utterance and stops before
 the limit (`SYSTEM_FROM = "auto"` in a new session finishes it).
 
-**Backup track (w2v-BERT 2.0):**
+**w2v-BERT 2.0 track (since 2026-12-02, `w2vbert_t4` → `w2vbert_t4_stage2`):** stage 1 on reliable + religious beat
+Omnilingual-300M on validation (greedy 0.129 vs 0.161). Stage 2 is well-guided pseudo-labelling. The stage-1 model
+transcribes `Train_uncertain`, LM-decoded when its exported `system/` is attached. On the clips where its words agree with
+the transcript and it is confident (top 70 %), the provided words are kept, the tones come from the teacher, and the clip
+trains at full weight. `STUDENT_KEEP_LAYERS = 16` makes the student smaller and faster.
+
+**Backup track (w2v-BERT 2.0, original design):**
 
 1. **Teacher** (accurate, not frugal): full w2v-BERT 2.0 (MIT), trained on trusted tones (reliable + religious), with InterCTC at layers 12 and 16.
 2. **Use the uncertain 198 h automatically.** The teacher scores every clip:
@@ -132,3 +138,6 @@ Allowed (commercial use OK): **w2v-BERT 2.0 (MIT)**, **Omnilingual ASR (Apache-2
 | 2026-11-25 | omniasr-ctc-300m-v2, stage 1, **only 500 steps** (lr still warming up, ≤ 5e-6) | reliable + religious | greedy | 34.6 % | 18.8 % | — | val TSER 29.3 %, blend 29.5 %. 21 s/step: T4 ran *emulated* bf16 (fixed: fp16 on sm < 8) |
 | 2026-11-25 | omniasr-ctc-300m-v2, stage 1, 10 h budget (fp16) | reliable + religious | int8 ONNX + KenLM 4-gram, beam 16 | **TSER 18.2 %** (200 utts, `measure_frugality.py`) | — | — | official `score` 0.145. Test transcription (4 shards, RTF ≈ 0.59 each) was killed at the 12 h limit, half done → session clock + resumable stage 12 added |
 | 2026-11-26 | same model, test finished in a second session | | | | | **LB 0.13** (new metric) | 0 empty lines; tones on 46 % of syllables (references 47 %). Leaders ≈ 0.06 |
+| 2026-11-30 | omni v2, stage 2 (uncertain at weight 0.3, Bible fix) | + uncertain 105 h | int8 + KenLM, beam 32 | greedy 0.202 (wWER) | 0.073 | greedy 0.159, **LM 0.128** | the uncertain data counted for ~15 %: little gain |
+| 2026-12-02 | omni v2, stage 1 again, 7,606 steps (9.5 h) | reliable + religious | int8 + KenLM, beam 64 | greedy 0.208 | 0.076 | greedy 0.164, **LM 0.126** | as good as stage 2: Omnilingual-300M plateaus at ~0.125 with the LM |
+| 2026-12-05 | **w2v-BERT 2.0**, 24 layers, 1 session (2,520 steps, 13.5 s/step on a T4) | reliable + religious | greedy (KenLM build failed: stale apt index) | greedy **0.165** | **0.058** | greedy **0.129** | LB 0.13 = greedy. Export was 3.1 GB / 2.6 GB RAM: leftover fp32 files, unquantised pointwise convs, torch import, 20 s chunks. Fixed: 587 MB, peak 1.25 GB (measured, full-size random weights) |

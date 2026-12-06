@@ -50,6 +50,10 @@ def load_featurizer(system: Path):
     numpy: no transformers import at inference (faster loading, less RAM). w2v-BERT fbanks use the HF extractor."""
     cfg = json.loads((system / "preprocessor_config.json").read_text())
     kind = cfg.get("feature_extractor_type", "")
+    if (system / "fbank.npz").exists():           # w2v-BERT: NumPy port of the HF front end (no torch import, -200+ MB)
+        from fonasr.fbank import KaldiFbank
+        fb = KaldiFbank(system / "fbank.npz")
+        return fb.features, "input_features"
     if kind in RAW_WAVE_FE:
         omni, norm = kind.startswith("OmniASR"), cfg.get("do_normalize", True)
         eps = 1e-5 if omni else 1e-7      # same epsilons as the HF extractors
@@ -73,7 +77,12 @@ def load_backend(system: Path, name: str):
         so = ort.SessionOptions()
         so.intra_op_num_threads = THREADS; so.inter_op_num_threads = 1
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.graph_optimization_level = {"basic": ort.GraphOptimizationLevel.ORT_ENABLE_BASIC,
+                                       "extended": ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED}.get(
+            os.environ.get("FON_ORT_OPT", "all"), ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
+        so.enable_cpu_mem_arena = False          # return activation memory after each utterance (2 GB RAM limit)
+        if os.environ.get("FON_ORT_NO_PREPACK", "1") == "1":   # prepacked int8 weights are a second copy in RAM
+            so.add_session_config_entry("session.disable_prepacking", "1")
         sess = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
         return lambda x: sess.run(None, {"x": x})[0][0]
     import torch
@@ -91,7 +100,10 @@ def main():
     ap.add_argument("--csv", required=True); ap.add_argument("--root", required=True); ap.add_argument("--output", required=True)
     ap.add_argument("--system", default=str(Path(__file__).resolve().parent / "system"))
     ap.add_argument("--syllabify", action="store_true", help="write ID,Target with syllabify() applied")
-    ap.add_argument("--max-chunk-s", type=float, default=20.0)
+    ap.add_argument("--max-chunk-s", type=float, default=None,
+                    help="split longer audio at silences; default decode.json's max_chunk_s, else 15 s for w2v-BERT "
+                         "(its relative-position attention makes peak RAM grow with the square of the length: "
+                         "1.30 GB at 15 s vs 1.75 GB at 20 s, measured) and 20 s otherwise")
     ap.add_argument("--threads", type=int, default=1, help="CPU threads (1 = competition setting)")
     ap.add_argument("--shard", default=None, help="K/N: only process rows K, K+N, K+2N... (parallel runs)")
     ap.add_argument("--log-every", type=int, default=500, help="progress line every N utterances (0 = off)")
@@ -106,6 +118,8 @@ def main():
     tok = CharTokenizer.load(system / "tokenizer.json")
     run = load_backend(system, name)
     dec_cfg = json.loads((system / "decode.json").read_text()) if (system / "decode.json").exists() else {}
+    if a.max_chunk_s is None:
+        a.max_chunk_s = float(dec_cfg.get("max_chunk_s", 15.0 if (system / "fbank.npz").exists() else 20.0))
     decoder = None
     if dec_cfg.get("beam_width", 1) > 1:
         from fonasr.decode import beam, build_beam_decoder

@@ -78,6 +78,24 @@ def test_metrics():
     assert selection_score({"TSER": 0.3}) == 0.3 and selection_score({}) == float("inf")
 
 
+def test_pseudo_labels_keep_human_words_take_teacher_tones():
+    import pandas as pd
+    from fonasr.data import merge_teacher_tones, uncertain_policy
+    h, t = make_target("Un nɔ ɖu nu ɖo xwe"), make_target("Un nɔ́ ɖu nǔ ɖé xwé")
+    # aligned words with the same letters take the teacher's tones; "ɖo" vs "ɖé" differ in letters: human kept
+    assert merge_teacher_tones(h, t) == make_target("Un nɔ́ ɖu nǔ ɖo xwé")
+    assert merge_teacher_tones(h, make_target("nɔ́ ɖu")) == make_target("Un nɔ́ ɖu nu ɖo xwe")   # teacher drops words
+    df = pd.DataFrame({"source": ["reliable", "uncertain", "uncertain", "uncertain"],
+                       "target": [h, h, h, h], "target_notone": [make_target(h, "notone")] * 4,
+                       "ser_notone": [None, 0.1, 0.1, 0.9], "ter_cond": [None, 0.5, 0.1, 0.1],
+                       "conf": [None, 0.99, 0.5, 0.99], "teacher": [None, "Un nɔ́ ɖu nǔ", "x", "y"]})
+    out = uncertain_policy(df, pseudo=True, min_conf_quantile=0.5)
+    assert len(out) == 3                                         # words disagree -> dropped
+    assert out.w_tonal.tolist() == [1.0, 1.0, 0.3]               # confident -> full weight; unsure -> old rule
+    assert out.target.iloc[1].startswith(make_target("Un nɔ́ ɖu nǔ"))
+    assert out.target.iloc[2] == h                               # not confident enough: human tones kept
+
+
 def test_sampler_budget():
     rng = np.random.default_rng(0)
     d = rng.uniform(1, 20, 2000)

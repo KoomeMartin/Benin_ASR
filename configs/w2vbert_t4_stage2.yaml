@@ -1,0 +1,38 @@
+# STAGE 2 of the w2v-BERT track: well-guided pseudo-labelling (Noisy Student, Park et al. 2020; Xu et al. 2021).
+#   * the stage-1 w2v-BERT (teacher) transcribes every Train_uncertain clip, with the KenLM beam when its exported
+#     system/ is attached (notebook stage 7 -> scripts/score_uncertain.py --lm-dir);
+#   * clips whose words disagree with the provided transcript are dropped (ser_notone > 0.25);
+#   * on the clips the teacher is confident about (top 70 % by conf), the provided words are kept and the TONES come
+#     from the teacher (fonasr.data.merge_teacher_tones), trained at full weight; the rest keep weight 0.3 / 0;
+#   * the student continues from the teacher with augmentation on (SpecAugment, speed, noise): the "noisy" part.
+# keep_layers: 16 gives the small student (RTF ~0.31 instead of ~0.53); InterCTC at 16 trained it for that cut.
+# The notebook sets: model.init_from, data.uncertain_scores, train.time_budget_h.
+data:
+  sources: [reliable, religious, uncertain]
+  religious_val_books: [2SA]
+  uncertain_scores: null
+  uncertain: {max_ser_notone: 0.25, max_ter_cond: 0.35, tone_weight: 0.3, pseudo: true, min_conf_quantile: 0.3,
+              pseudo_weight: 1.0}
+  max_hours_per_speaker: 6.0            # uncertain voices only (78 voices, up to 21 h each): 198 h -> 129 h
+model:
+  init_from: null
+  keep_layers: null                     # 16 = the smaller, faster student
+  unit: nfd
+  aux: true
+  inter_layers: [12, 16]
+  overrides: {mask_time_prob: 0.05, mask_time_length: 10, mask_feature_prob: 0.01, layerdrop: 0.05}
+train:
+  max_steps: 30000                      # shrunk automatically to the session's time budget
+  lr_encoder: 2.0e-5                    # continuing a fine-tuned model
+  lr_head: 2.0e-4
+  warmup_steps: 500
+  freeze_encoder_steps: 0
+  hold_frac: 0.4
+  batch_seconds: 120
+  grad_accum: 4
+  aux_weight: 0.2
+  inter_weight: 0.3
+  source_weights: {religious: 0.6, uncertain: 1.0}
+  eval_every: 1000
+  eval_max_utts: 800
+  keep_last: 3

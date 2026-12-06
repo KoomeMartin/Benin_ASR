@@ -10,6 +10,12 @@ down-weight (or zero) its tonal loss — see fonasr.data.uncertain_policy.
 
 The teacher should be trained on reliable (+religious) only, so it is not biased by the data it judges.
 
+Pseudo-labelling (fonasr.data.uncertain_policy(pseudo=True)) also needs, per clip:
+    teacher     greedy transcript; teacher_lm: the same decoded with the KenLM beam search (--lm-dir, a folder with
+                lm.bin, unigrams.txt and decode.json, e.g. the teacher's exported system/); the comparisons above use
+                teacher_lm when it is available (Xu et al. 2021: LM-decoded pseudo-labels are better)
+    conf        mean posterior of the emitted (non-blank) frames: low = the teacher is unsure of this clip
+
     python scripts/score_uncertain.py --model outputs/teacher/averaged --data-dir data --out outputs/uncertain_scores.csv
 """
 import argparse
@@ -44,11 +50,21 @@ def compare(ref: str, hyp: str):
     return seg, ton, wrong / max(1, len(pairs))
 
 
+def confidence(logp, blank_id: int = 0) -> float:
+    """Mean posterior of the frames where the teacher emits a symbol (argmax != blank)."""
+    import numpy as np
+    best = logp.max(-1)
+    emit = logp.argmax(-1) != blank_id
+    return float(np.exp(best[emit]).mean()) if emit.any() else 0.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True); ap.add_argument("--data-dir", default="data")
     ap.add_argument("--audio-root"); ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--lm-dir", help="folder with lm.bin, unigrams.txt, decode.json (alpha/beta/beam): LM-decoded "
+                                     "teacher transcripts as well (CPU beam search, parallel on Linux)")
     a = ap.parse_args()
     from transformers import AutoFeatureExtractor
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -59,14 +75,33 @@ def main():
     df = df[df.wav.map(lambda p: Path(p).exists())]
     if a.limit:
         df = df.head(a.limit)
+    decoder, beam_width = None, 16
+    if a.lm_dir:
+        import json
+        from fonasr.decode import build_beam_decoder
+        lm = Path(a.lm_dir)
+        dc = json.loads((lm / "decode.json").read_text()) if (lm / "decode.json").exists() else {}
+        uni = (lm / "unigrams.txt").read_text(encoding="utf-8").split() if (lm / "unigrams.txt").exists() else None
+        decoder = build_beam_decoder(tok, str(lm / "lm.bin"), dc.get("alpha", 0.5), dc.get("beta", 0.0), uni)
+        beam_width = int(dc.get("beam_width", 16))
+        print(f"LM-decoded teacher transcripts: {lm / 'lm.bin'}  alpha {dc.get('alpha')} beta {dc.get('beta')} "
+              f"beam {beam_width}", flush=True)
     rows = []
     for start in range(0, len(df), 2000):           # chunks: bounded memory, partial results survive
         part = df.iloc[start:start + 2000]
-        hyps = greedy_texts(predict_logprobs(model, part, fe, device), tok)
-        for (_, r), h in zip(part.iterrows(), hyps):
-            seg, ton, terc = compare(r.transcription, h)
+        logps = predict_logprobs(model, part, fe, device)
+        hyps = greedy_texts(logps, tok)
+        confs = [confidence(x, tok.blank_id) for x in logps]
+        lm_hyps = None
+        if decoder is not None:
+            from fonasr.decode import decode_all
+            lm_hyps = decode_all(logps, decoder, beam_width)
+        for k, ((_, r), h) in enumerate(zip(part.iterrows(), hyps)):
+            best = lm_hyps[k] if lm_hyps is not None else h
+            seg, ton, terc = compare(r.transcription, best)
             rows.append({"id": r.id, "speaker_id": r.speaker_id, "protocol": r.protocol, "duration": r.duration,
-                         "ser_notone": seg, "ser_tonal": ton, "ter_cond": terc, "teacher": h})
+                         "ser_notone": seg, "ser_tonal": ton, "ter_cond": terc, "conf": confs[k], "teacher": h,
+                         **({"teacher_lm": best} if lm_hyps is not None else {})})
         pd.DataFrame(rows).to_csv(a.out, index=False)
         print(f"{len(rows):,}/{len(df):,} scored", flush=True)
     s = pd.DataFrame(rows)

@@ -74,10 +74,29 @@ def basic_filter(df: pd.DataFrame, min_s=0.5, max_s=20.0, frame_rate=50.0, max_t
 def attach_uncertain_scores(df: pd.DataFrame, scores_csv: str | Path) -> pd.DataFrame:
     """Merge the per-utterance teacher scores produced by scripts/score_uncertain.py."""
     s = pd.read_csv(scores_csv)
-    return df.merge(s[["id", "ser_notone", "ser_tonal", "ter_cond"]], on="id", how="left")
+    cols = [c for c in ("id", "ser_notone", "ser_tonal", "ter_cond", "conf", "teacher", "teacher_lm") if c in s]
+    return df.merge(s[cols], on="id", how="left")
 
 
-def uncertain_policy(df: pd.DataFrame, max_ser_notone=0.25, max_ter_cond=0.35, tone_weight=0.3) -> pd.DataFrame:
+def merge_teacher_tones(human: str, teacher: str) -> str:
+    """Pseudo-label that keeps the HUMAN words and takes the TEACHER's tones: a human word whose tone-free form equals
+    the aligned teacher word is replaced by the teacher's (tone-marked) word; every other word stays as written.
+    Uncertain transcripts have trustworthy words but doubtful tones, so only the tones are re-labelled.
+    Both inputs are normalised targets (make_target: NFD, lower case, no punctuation)."""
+    from difflib import SequenceMatcher
+
+    from .official import strip_tones
+    hw, tw = human.split(), teacher.split()
+    hb, tb = [strip_tones(w) for w in hw], [strip_tones(w) for w in tw]
+    out = list(hw)
+    for blk in SequenceMatcher(None, hb, tb, autojunk=False).get_matching_blocks():
+        for k in range(blk.size):
+            out[blk.a + k] = tw[blk.b + k]
+    return " ".join(out)
+
+
+def uncertain_policy(df: pd.DataFrame, max_ser_notone=0.25, max_ter_cond=0.35, tone_weight=0.3, pseudo=False,
+                     min_conf_quantile=0.3, pseudo_weight=1.0) -> pd.DataFrame:
     """Automatic filtering / weighting of Train_uncertain (allowed by the rules; manual correction is not).
 
     * segments clearly wrong (teacher vs transcript, tone-free syllable error > max_ser_notone) -> dropped
@@ -85,6 +104,12 @@ def uncertain_policy(df: pd.DataFrame, max_ser_notone=0.25, max_ter_cond=0.35, t
       (the clip still trains the tone-free auxiliary head)
     * otherwise                                                                          -> tonal loss weight `tone_weight`
     Rows of other sources get weight 1. Without teacher scores every uncertain clip gets `tone_weight`.
+
+    `pseudo=True` (well-guided pseudo-labelling, Noisy Student / Xu et al. 2021): uncertain clips whose words agree
+    with the teacher (ser_notone <= max_ser_notone) AND on which the teacher is confident (`conf` above the
+    `min_conf_quantile` quantile of the uncertain clips) are re-labelled with the teacher's tones
+    (merge_teacher_tones, LM-decoded transcript if available) and trained at full weight `pseudo_weight`.
+    The other clips follow the rules above.
     """
     df = df.copy()
     df["w_tonal"] = 1.0
@@ -95,6 +120,21 @@ def uncertain_policy(df: pd.DataFrame, max_ser_notone=0.25, max_ter_cond=0.35, t
         df.loc[unc, "w_tonal"] = np.where(df.loc[unc, "ter_cond"] > max_ter_cond, 0.0, tone_weight)
         print(f"uncertain_policy: dropped {int(drop.sum()):,}; tonal weight 0 for "
               f"{int((unc & (df.w_tonal == 0)).sum()):,}; {tone_weight} for the rest")
+        if pseudo:
+            from .text import make_target
+            hyp_col = "teacher_lm" if "teacher_lm" in df and df.loc[unc, "teacher_lm"].notna().any() else "teacher"
+            if hyp_col not in df or "conf" not in df:
+                raise ValueError("pseudo=True needs scores from scripts/score_uncertain.py with `teacher` and `conf`")
+            thr = df.loc[unc, "conf"].quantile(min_conf_quantile)
+            pl = unc & (df.conf >= thr) & df[hyp_col].notna()
+            new = [merge_teacher_tones(h, make_target(str(t))) for h, t in zip(df.loc[pl, "target"], df.loc[pl, hyp_col])]
+            changed = sum(a != b for a, b in zip(df.loc[pl, "target"], new))
+            df.loc[pl, "target"] = new
+            df.loc[pl, "target_notone"] = [make_target(t, "notone") for t in new]
+            df.loc[pl, "w_tonal"] = pseudo_weight
+            print(f"pseudo-labels ({hyp_col}, conf >= {thr:.3f}): {int(pl.sum()):,} uncertain clips at weight "
+                  f"{pseudo_weight}, tones changed in {changed:,} of them; "
+                  f"{int((unc & ~pl).sum()):,} keep the rules above")
     else:
         df.loc[unc, "w_tonal"] = tone_weight
     return df
