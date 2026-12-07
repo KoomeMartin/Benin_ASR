@@ -82,10 +82,14 @@ def main():
         lm = Path(a.lm_dir)
         dc = json.loads((lm / "decode.json").read_text()) if (lm / "decode.json").exists() else {}
         uni = (lm / "unigrams.txt").read_text(encoding="utf-8").split() if (lm / "unigrams.txt").exists() else None
-        decoder = build_beam_decoder(tok, str(lm / "lm.bin"), dc.get("alpha", 0.5), dc.get("beta", 0.0), uni)
-        beam_width = int(dc.get("beam_width", 16))
-        print(f"LM-decoded teacher transcripts: {lm / 'lm.bin'}  alpha {dc.get('alpha')} beta {dc.get('beta')} "
-              f"beam {beam_width}", flush=True)
+        try:
+            decoder = build_beam_decoder(tok, str(lm / "lm.bin"), dc.get("alpha", 0.5), dc.get("beta", 0.0), uni)
+            beam_width = int(dc.get("beam_width", 16))
+            print(f"LM-decoded teacher transcripts: {lm / 'lm.bin'}  alpha {dc.get('alpha')} beta {dc.get('beta')} "
+                  f"beam {beam_width}", flush=True)
+        except Exception as e:                       # e.g. pyctcdecode / kenlm not installed: greedy pseudo-labels
+            decoder = None
+            print(f"WARNING: no LM decoding ({e!r}); teacher transcripts are greedy", flush=True)
     rows = []
     for start in range(0, len(df), 2000):           # chunks: bounded memory, partial results survive
         part = df.iloc[start:start + 2000]
