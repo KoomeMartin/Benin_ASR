@@ -96,6 +96,29 @@ def test_pseudo_labels_keep_human_words_take_teacher_tones():
     assert out.target.iloc[2] == h                               # not confident enough: human tones kept
 
 
+def test_inter_ctc_states_match_hf_and_survive_layerdrop():
+    try:
+        import torch
+        import transformers
+    except ImportError:
+        return
+    from fonasr.models import CTCModel
+    cfg = transformers.Wav2Vec2BertConfig(hidden_size=32, num_hidden_layers=6, num_attention_heads=2, intermediate_size=64,
+                                          feature_projection_input_dim=16, output_hidden_size=32, layerdrop=0.0)
+    m = CTCModel(transformers.Wav2Vec2BertModel(cfg), vocab_size=10, inter_layers=(2, 6)).eval()
+    x = {"input_features": torch.randn(2, 20, 16), "attention_mask": torch.ones(2, 20, dtype=torch.long)}
+    with torch.no_grad():
+        ref = m.encoder(**x, output_hidden_states=True).hidden_states
+        _, got = m._run_with_inter(x)
+    for k, h in zip(m.inter_layers, got):          # same convention as hidden_states[k] when nothing is dropped
+        assert torch.allclose(ref[k], h, atol=1e-5)
+    m.encoder.config.layerdrop = 0.7               # most layers skipped: hidden_states would be too short
+    m.train()
+    for _ in range(20):
+        res = m(x)
+        assert len(res["inter_logits"]) == 2 and res["inter_logits"][1].shape == res["logits"].shape
+
+
 def test_sampler_budget():
     rng = np.random.default_rng(0)
     d = rng.uniform(1, 20, 2000)

@@ -139,9 +139,50 @@ class CTCModel(nn.Module):
             lens = self.encoder._get_feat_extract_output_lengths(lens)
         return lens.clamp(max=n_frames).long()
 
+    def _run_with_inter(self, inputs: dict):
+        """Encoder forward that also returns the hidden state after each InterCTC layer k (= hidden_states[k]).
+
+        transformers 5 builds `hidden_states` from hooks on each layer, so a layer skipped by LayerDrop leaves no entry:
+        the tuple gets shorter and its indices shift (a 16-layer student with InterCTC at 12 crashed with IndexError
+        once 5 layers were dropped in one batch). Here the state after k layers is the output of the last layer < k that
+        ran, or, if all of them were skipped, the input of the first layer that ran."""
+        layers = _layer_list(self.encoder)
+        top = min(max(self.inter_layers), len(layers) - 1)
+        rec, handles = {}, []
+
+        def pre(j):
+            def f(_m, args, kwargs):
+                rec[("in", j)] = args[0] if args else next(iter(kwargs.values()))
+            return f
+
+        def post(j):
+            def f(_m, _a, o):
+                rec[("out", j)] = o[0] if isinstance(o, (tuple, list)) else o
+            return f
+
+        try:
+            for j, layer in enumerate(layers[: top + 1]):
+                handles.append(layer.register_forward_pre_hook(pre(j), with_kwargs=True))
+                handles.append(layer.register_forward_hook(post(j)))
+            out = self.encoder(**inputs)
+        finally:
+            for h in handles:
+                h.remove()
+
+        def state(k):
+            ran = [j for j in range(k) if ("out", j) in rec]
+            if ran:
+                return rec[("out", ran[-1])]
+            later = [j for j in range(k, top + 1) if ("in", j) in rec]
+            return rec[("in", later[0])] if later else out.last_hidden_state
+        return out, [state(k) for k in self.inter_layers]
+
     def forward(self, inputs: dict, with_aux: bool = True) -> dict:
         want_hidden = bool(self.inter_layers) and self.training
-        out = self.encoder(**inputs, output_hidden_states=want_hidden)
+        if want_hidden:
+            out, inter_h = self._run_with_inter(inputs)
+        else:
+            out = self.encoder(**inputs)
         h = self.final_norm(out.last_hidden_state)
         res = {"logits": self.head(self.drop(h))}
         frame_mask = getattr(out, "attention_mask", None)        # OmniASR returns its frame-level mask
@@ -150,7 +191,7 @@ class CTCModel(nn.Module):
         if with_aux and self.aux_head is not None:
             res["aux_logits"] = self.aux_head(self.drop(h))
         if want_hidden:
-            res["inter_logits"] = [self.head(self.drop(self._inter_norm(out.hidden_states[k]))) for k in self.inter_layers]
+            res["inter_logits"] = [self.head(self.drop(self._inter_norm(h))) for h in inter_h]
         return res
 
     # ---------------------------------------------------------------- persistence
