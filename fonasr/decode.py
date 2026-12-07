@@ -56,7 +56,7 @@ def decode_all(logps: list[np.ndarray], decoder, beam_width: int = 16, n_jobs: i
 
 
 def tune_decoder(logps: list[np.ndarray], refs: list[str], tok: CharTokenizer, kenlm_path: str, unigrams=None,
-                 alphas=(0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9), betas=(-1.0, -0.5, 0.0, 0.5, 1.0, 2.0),
+                 alphas=(0.2, 0.3, 0.4, 0.5, 0.6, 0.7), betas=(-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0),
                  beams=(16, 32, 64), coarse_utts: int = 800, fine_utts: int = 2000, top_k: int = 3,
                  n_jobs: int | None = None, frame_rate: float = 50.0) -> dict:
     """Two-stage search of the beam decoder on the leaderboard metric (wWER):

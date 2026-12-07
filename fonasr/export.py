@@ -62,7 +62,8 @@ def export_onnx(model: CTCModel, feature_extractor, out_dir: str | Path, opset: 
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     model = model.float().eval().cpu()
     model.aux_head = None; model.inter_layers = ()
-    n_pw = pointwise_convs_to_linear(model)
+    import os
+    n_pw = pointwise_convs_to_linear(model) if os.environ.get("FON_EXPORT_POINTWISE", "1") == "1" else 0
     if n_pw:
         print(f"export: {n_pw} pointwise convolutions as MatMul (quantised to int8 with the rest)")
     name = feature_extractor.model_input_names[0]            # "input_features" (w2v-BERT) or "input_values"
